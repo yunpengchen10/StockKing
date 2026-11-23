@@ -15,6 +15,14 @@ import * as themeDisplay from './themeDisplay.mjs'
 import * as customStockScreen from './customStockScreen.mjs'
 
 const flush = async () => { for (let n = 0; n < 30; n++) await Promise.resolve(); await vue.nextTick() }
+
+test('only scheduled early scans identify the first scheduled full window', () => {
+  const channel = { diagnostics: { windowReady: false, earliestEligibleAt: '09:42' } }
+  const note = (official, scanSlot) => pickLedger.channelWindowNote(channel, { official, scanSlot }, String)
+  for (const slot of ['0920', '0940']) assert.match(note(true, slot), /09:42.*按计划首个完整窗口为 09:55/)
+  assert.doesNotMatch(note(false, '0940'), /09:55/)
+  assert.doesNotMatch(note(true, '1455'), /09:55/)
+})
 const deferred = () => {
   let resolve, reject
   const promise = new Promise((yes, no) => { resolve = yes; reject = no })
@@ -55,7 +63,10 @@ test('strategy choice applies to the next scan while current published labels an
   row.strategyMatches=[{id:'trend_space',name:'趋势空间',version:'1',rank:1,reasons:['趋势理由'],evidence:[{label:'均线',value:20,unit:'元',source:'fixture',sourceTime:saved.generatedAt}]},
     {id:'theme_lead',name:'题材领涨',version:'1',rank:2,reasons:['题材理由'],evidence:[]}]
   publish(saved,'strategy-old',[row]); Object.assign(saved.adaptive.publishedPicks,{strategyId:'all',strategyName:'全部打法',strategyVersion:'1',channels:[
-    {id:'trend_space',name:'趋势空间',version:'1',count:1},{id:'countertrend_leader',name:'逆势领涨',version:'1',count:0,reason:'市场环境未满足'}]})
+    {id:'trend_space',name:'趋势空间',version:'1',count:1},{id:'countertrend_leader',name:'逆势领涨',version:'1',count:0,reason:'市场环境未满足'},
+    {id:'divergence_strength',name:'分歧转强',version:'2',count:0,diagnostics:{candidateCount:10,eligibilityRejectedCount:1,
+      missingEvidenceCount:7,patternRejectedCount:2,matchedCount:0,windowReady:false,earliestEligibleAt:'2026-11-19T09:42:00+08:00'},
+      exclusions:{'同行数据不足':7}}]})
   const fresh=structuredClone(saved);fresh.generatedAt='2026-11-19T11:00:00+08:00';fresh.adaptive.generatedAt=fresh.generatedAt;fresh.adaptive.run_id='strategy-new';fresh.displayRunId='strategy-new'
   Object.assign(fresh.adaptive.publishedPicks,{runId:'strategy-new',strategyId:'theme_lead',strategyName:'题材领涨'})
   const starts=[]
@@ -68,6 +79,8 @@ test('strategy choice applies to the next scan while current published labels an
     assert.equal(state.selectedStrategy,'all')
     assert.match(mounted.visibleText(),/趋势空间.*题材理由|趋势理由/s)
     assert.match(mounted.visibleText(),/逆势领涨.*0 只.*市场环境未满足/s)
+    assert.match(mounted.visibleText(),/候选 10 只.*公共准入未通过 1 只.*证据不足 7 只.*已评估但条件未满足 2 只/s)
+    assert.match(mounted.visibleText(),/分钟窗口最早可评估时间/)
     assert.equal(state.rankedPicks.length,1)
     state.selectedStrategy='theme_lead'; await flush()
     assert.equal(state.publication.strategyId,'all')

@@ -1,4 +1,26 @@
 const present = value => value !== null && value !== undefined && value !== ''
+
+export function channelAssessment(channel) {
+  const d = channel.diagnostics
+  if (!d) return channel.reason || (channel.count === 0 ? '此轮未记录分项评估。' : '')
+  const parts = [
+    ['候选', d.candidateCount], ['公共准入未通过', d.eligibilityRejectedCount],
+    ['证据不足', d.missingEvidenceCount], ['已评估但条件未满足', d.patternRejectedCount],
+    ['规则命中', d.matchedCount],
+  ]
+  if (d.unclassifiedCount > 0) parts.push(['未分类', d.unclassifiedCount])
+  const summary = parts.filter(([, count]) => Number.isInteger(count))
+    .map(([label, count]) => `${label} ${count} 只`).join(' · ')
+  return summary || channel.reason || ''
+}
+
+export function channelWindowNote(channel, round, formatTime) {
+  const d = channel.diagnostics
+  if (d?.windowReady !== false || !d.earliestEligibleAt) return ''
+  const earliest = '分钟窗口最早可评估时间 ' + formatTime(d.earliestEligibleAt)
+  return round?.official === true && ['0920', '0940'].includes(round.scanSlot)
+    ? earliest + '。按计划首个完整窗口为 09:55。' : earliest
+}
 export const LEDGER_STATUS = {
   pending: '待复盘', pending_review: '待复盘', not_due: '尚未到期', due: '已到期，待执行',
   review_not_run: '已到期，尚未执行', calendar_unavailable: '交易日历待核验',

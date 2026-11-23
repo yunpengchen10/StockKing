@@ -1,9 +1,11 @@
 """Declarative research strategies evaluated against a frozen scan's evidence."""
 from __future__ import annotations
 
-from collections import Counter
+from bisect import bisect_right
+from collections import Counter, defaultdict
 from contextlib import closing
-from datetime import datetime
+from datetime import datetime, timedelta
+from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path
@@ -18,15 +20,15 @@ from .research_policy import DEFAULT_PARAMETERS
 from .theme_rotation import _invalid_quote_evidence
 from src.services.public_market_quotes import market_phase
 
-VERSION = 'strategy-channels-v1'
+VERSION = 'strategy-channels-v2'
 BUILTINS = (
     {'id': 'trend_space', 'name': '趋势空间', 'version': '1',
      'description': '复用原趋势空间规则，均线多头，已记录压力空间覆盖支撑及波动风险，按风险空间排序'},
-    {'id': 'theme_lead', 'name': '题材先手', 'version': '1',
+    {'id': 'theme_lead', 'name': '题材先手', 'version': '2',
      'description': '先于同行突破，随后同行上涨扩散，排除目标自身贡献'},
-    {'id': 'divergence_strength', 'name': '分歧转强', 'version': '1',
+    {'id': 'divergence_strength', 'name': '分歧转强', 'version': '2',
      'description': '实际回落后收复前高，同行同步改善'},
-    {'id': 'countertrend_leader', 'name': '逆势领涨', 'version': '1',
+    {'id': 'countertrend_leader', 'name': '逆势领涨', 'version': '2',
      'description': '两次独立指数下探时抗跌，随后转强且超过同行'},
 )
 BUILTIN_IDS = frozenset(row['id'] for row in BUILTINS)
@@ -49,6 +51,18 @@ FIELDS = {
     'benchmarkReturnPct': '观察窗指数涨跌幅', 'peerAdvancingPct': '同行上涨占比',
 }
 OPS = {'gt', 'gte', 'lt', 'lte', 'eq'}
+
+
+def strategy_window(cutoff):
+    """Earliest possible decision using completed minutes in this trading session."""
+    cutoff = timestamp(cutoff)
+    if cutoff is None:
+        return {'cutoffAt': None, 'earliestEligibleAt': None, 'windowReady': False}
+    afternoon = cutoff.hour >= 13
+    opened = cutoff.replace(hour=13 if afternoon else 9, minute=0 if afternoon else 30, second=0, microsecond=0)
+    earliest = opened + timedelta(minutes=PARAMETERS['minimumPoints'])
+    return {'cutoffAt': cutoff.isoformat(), 'earliestEligibleAt': earliest.isoformat(),
+            'windowReady': cutoff.weekday() < 5 and cutoff >= earliest}
 
 
 def _definition(rule):
@@ -96,6 +110,7 @@ def validate_rule(document):
 def catalog_rules(custom_rules=()):
     sequence_parameters = {key: PARAMETERS[key] for key in ('minimumPoints', 'minimumWindowSeconds',
         'maximumGapSeconds', 'minimumPeersExcludingSelf', 'alignmentSeconds', 'anchorFractions')}
+    sequence_parameters['peerMembership'] = '采用当日已核验的完整题材成分及同窗真实价格，成分核验独立于热门题材排名'
     parameters = {
         'trend_space': {
             'implementationVersion': POTENTIAL_VERSION,
@@ -165,7 +180,7 @@ def _rows(run):
 def _base(row, now):
     code, name = str(row.get('code', '')), str(row.get('name', ''))
     if not re.fullmatch(r'(?:000|001|002|003|600|601|603|605)\d{3}', code) or 'ST' in name.upper():
-        return None
+        return None, ('eligibility', '不在主板非ST范围')
     quote = row.get('quote') or {}
     entry = assess_limit_entry(code, quote, now)
     if not entry['eligible']:
@@ -178,20 +193,23 @@ def _base(row, now):
                 or (_invalid_quote_evidence(quote) and not _valid_reference_metadata(quote, now))
                 or not high or not upper or high >= upper
                 or any(quote.get(key) for key in ('suspended', 'corporate_action', 'no_price_limit', 'trading_restricted'))):
-            return None
+            category = ('eligibility' if entry.get('status') in {'at_limit', 'touched_limit'}
+                        or any(quote.get(key) for key in ('suspended', 'corporate_action', 'no_price_limit', 'trading_restricted'))
+                        else 'missingEvidence')
+            return None, (category, entry['reason'])
         entry.update(price=quote.get('price'), limitUp=upper, sourceTime=stamp.isoformat(),
                      limitSource=quote.get('source'), referenceOnly=True)
     price, previous, low, high, amount = [number(quote.get(key)) for key in
                                           ('price', 'pre_close', 'low', 'high', 'amount')]
     if any(v is None or v <= 0 for v in (price, previous, low, high, amount)) or not low <= price <= high:
-        return None
+        return None, ('missingEvidence', '当日参考价、区间或累计成交额无法核验')
     return {'changePct': (price / previous - 1) * 100,
             'limitDistancePct': (entry['limitUp'] / price - 1) * 100,
             'amountCny': amount, 'rangePosition': (price - low) / (high - low) if high > low else 0.,
-            '_entry': entry}
+            '_entry': entry}, None
 
 
-def _points(packet, now):
+def _points(packet, now, cutoff):
     if not isinstance(packet, dict) or not packet.get('source') or packet.get('status', 'observed') != 'observed':
         return []
     received = timestamp(packet.get('observedAt') or packet.get('fetchedAt'))
@@ -200,7 +218,7 @@ def _points(packet, now):
     result = []
     for point in packet.get('points') or []:
         at, price = timestamp(point.get('sourceTime')), number(point.get('price'))
-        if at and at.date() == now.date() and at <= now and price and price > 0:
+        if at and at.date() == now.date() and at <= cutoff and at <= now and price and price > 0:
             result.append((at, price))
     # A later/duplicate point must not silently overwrite an earlier observation.
     result.sort()
@@ -218,51 +236,66 @@ def _points(packet, now):
 
 
 def _aligned(points, at):
-    candidates = [(abs((stamp - at).total_seconds()), price) for stamp, price in points if stamp <= at]
-    if not candidates:
+    index = bisect_right(points, (at, float('inf'))) - 1
+    if index < 0:
         return None
-    seconds, price = min(candidates)
-    return price if seconds <= 60 else None
+    stamp, price = points[index]
+    return price if (at - stamp).total_seconds() <= 60 else None
 
 
-def _peer_group(row, run, paths, times):
-    """Compare the same members at every anchor, excluding the target itself."""
-    themes = (run.get('themeBoard') or {}).get('themes') or []
-    choices = []
-    for theme in themes:
-        members = theme.get('memberCodes') or []
-        stamp = timestamp(theme.get('sourceTime'))
-        if row['code'] not in members or not stamp or stamp > timestamp(run['generatedAt']):
+def _peer_index(board, paths, now):
+    by_member = defaultdict(list)
+    for theme in board.get('peerGroups', board.get('themes') or []):
+        members = set(theme.get('memberCodes') or ())
+        known = timestamp(theme.get('sourceTime'))
+        if not known or known.date() != now.date() or known > now:
             continue
+        available = sorted(code for code in members if paths.get(code))
+        if len(available) < 4:
+            continue
+        entry = (theme, len(members) - 1, available)
+        for code in available:
+            by_member[code].append(entry)
+    return by_member
+
+
+def _peer_group(row, run, times, groups, aligned_peer_prices):
+    """Compare the same members at every anchor, excluding the target itself."""
+    choices = []
+    for theme, member_count, members in groups.get(row['code'], ()):
         peers = {}
-        for code in set(members) - {row['code']}:
-            values = [_aligned(paths.get(code, []), at) for at in times]
-            if all(value is not None for value in values):
+        for code in members:
+            if code == row['code']:
+                continue
+            values = aligned_peer_prices(code, times)
+            if values is not None:
                 peers[code] = values
         if len(peers) >= 3:
-            choices.append((len(peers), theme, peers))
+            choices.append((len(peers), theme, peers, member_count))
     if not choices:
         return None
-    _, theme, peers = max(choices, key=lambda item: (item[0], str(item[1].get('id'))))
+    _, theme, peers, member_count = max(choices, key=lambda item: (item[0], str(item[1].get('id'))))
     returns = [sum((values[i] / values[0] - 1) * 100 for values in peers.values()) / len(peers)
                for i in range(len(times))]
     breadth = [sum(values[i] > values[0] for values in peers.values()) / len(peers) * 100
                for i in range(len(times))]
     return {'name': theme.get('name'), 'id': theme.get('id'), 'codes': sorted(peers),
-            'returns': returns, 'breadth': breadth, 'memberCount': len(set(theme['memberCodes'])) - 1,
+            'returns': returns, 'breadth': breadth, 'memberCount': member_count,
             'sourceTime': theme['sourceTime'], 'source': theme.get('source') or (run.get('themeBoard') or {}).get('source')}
 
 
-def _sequence(row, run, paths, now):
+def _sequence(row, run, paths, groups, aligned_peer_prices):
     points = paths.get(row['code'], [])
-    if len(points) < 12 or (points[-1][0] - points[0][0]).total_seconds() < 600:
+    if (len(points) < PARAMETERS['minimumPoints']
+            or (points[-1][0] - points[0][0]).total_seconds() < PARAMETERS['minimumWindowSeconds']):
         return None, '缺少至少 10 分钟的连续价格序列'
-    if any((later[0] - earlier[0]).total_seconds() > 120 for earlier, later in zip(points, points[1:])):
+    if any((later[0] - earlier[0]).total_seconds() > PARAMETERS['maximumGapSeconds']
+           for earlier, later in zip(points, points[1:])):
         return None, '分钟序列存在超过 2 分钟的缺口'
     # Five anchors let the decision express before/retracement/recovery order.
     indices = [round((len(points) - 1) * fraction / 4) for fraction in range(5)]
     anchors = [points[index] for index in indices]
-    peers = _peer_group(row, run, paths, [at for at, _ in anchors])
+    peers = _peer_group(row, run, tuple(at for at, _ in anchors), groups, aligned_peer_prices)
     if peers is None:
         return None, '缺少同窗至少 3 名剔除自身后的题材同行对照'
     prices = [price for _, price in anchors]
@@ -356,6 +389,8 @@ def _evaluate(strategy, row, base, sequence, benchmark, now, run):
             activity['rates'], activity['source'], sequence['anchors'][-1][0].isoformat(), '元' if activity['field'] == 'amount' else '股'))
         reasons = ['实际先上冲、回落，再放量连续修复并收复前段高点', '恢复速度超过剔除自身后的同行，同行同期改善']
     else:
+        if not benchmark:
+            return None, '缺少可核验的沪深300分钟序列'
         values = [_aligned(benchmark, at) for at, _ in sequence['anchors']]
         if any(value is None for value in values):
             return None, '指数与个股分钟时间无法对齐'
@@ -405,51 +440,78 @@ def build_strategy_publication(run, strategy_id='all', custom_rules=(), top_n=5)
     if now is None:
         raise ValueError('扫描缺少带时区的 generatedAt')
     packet = run.get('strategyMarketEvidence') or {}
-    paths = {code: _points(series, now) for code, series in (packet.get('stocks') or {}).items()}
-    benchmark = _points(packet.get('benchmark') or run.get('marketBenchmark') or {}, now)
-    evaluated, failures = {rule['id']: [] for rule in rules}, {rule['id']: Counter() for rule in rules}
+    cutoff = timestamp(packet.get('cutoffAt')) or now
+    paths = {code: _points(series, now, cutoff) for code, series in (packet.get('stocks') or {}).items()
+             if isinstance(series, dict) and series.get('code', code) == code}
+    index_packet = packet.get('benchmark') or run.get('marketBenchmark') or {}
+    benchmark = _points(index_packet, now, cutoff) if index_packet.get('code', '000300') == '000300' else []
+    evaluated = {rule['id']: [] for rule in rules}
+    failures = {rule['id']: Counter() for rule in rules}
     candidates = _rows(run)
     trend_items = {item['code']: item for item in select_potential_picks(run, None)}
     exclusions = [*list(_candidate_rows(run)), *(run.get('windvanes') or []), *(run.get('nextDayContinuationWatchlist') or []),
                   *((run.get('marketBrief') or {}).get('focusStocks') or [])]
     blocked = _blocked_codes(run, exclusions, now)
     needs_sequence = any(rule.get('baseStrategy', rule['id']) != 'trend_space' for rule in rules)
+    window = strategy_window(cutoff)
+    decision_window = strategy_window(now)
+    window_ready = (packet.get('windowReady') is not False and window['windowReady'] and cutoff <= now
+                    and window['earliestEligibleAt'] == decision_window['earliestEligibleAt'])
+    groups = _peer_index(run.get('themeBoard') or {}, paths, now) if needs_sequence and window_ready else {}
+
+    @lru_cache(maxsize=32768)
+    def aligned_peer_prices(code, times):
+        values = tuple(_aligned(paths[code], at) for at in times)
+        return values if None not in values else None
+
+    waiting_reason = '本交易时段尚未积累至少12个已完成的分钟点'
     for row in candidates:
-        base = _base(row, now) if row['code'] not in blocked else None
-        sequence, sequence_error = _sequence(row, run, paths, now) if base and needs_sequence else (None, None)
+        if row['code'] in blocked:
+            base, rejection = None, ('eligibility', '触板、信号撤回或已知风险排除')
+        else:
+            base, rejection = _base(row, now)
+        sequence, sequence_error = (_sequence(row, run, paths, groups, aligned_peer_prices)
+                                    if base and needs_sequence and window_ready else (None, None))
         cached = {}
         for rule in rules:
             base_id = rule.get('baseStrategy', rule['id'])
+            rejected = failures[rule['id']]
             if base_id == 'trend_space':
                 original = trend_items.get(row['code'])
                 if original is None:
-                    failures[rule['id']]['原趋势空间规则未入选'] += 1
+                    rejected['unclassified', '原趋势空间规则未入选'] += 1
                     continue
                 cached[base_id] = ({'features': {**(base or {}), 'score': 6-original['rank'],
                                                'rewardRisk': original.get('rewardRisk')},
                     'reasons': original['reasons'], 'evidence': [_evidence('趋势风险收益比', original.get('rewardRisk'),
                     original['source'], original['sourceTime'])]}, None)
+            elif base_id != 'eligible' and not window_ready:
+                rejected['missingEvidence', waiting_reason] += 1
+                continue
             elif base is None:
-                failures[rule['id']]['未触板报价或有效参考价未通过'] += 1
+                rejected[rejection] += 1
                 continue
             if base_id not in cached:
                 cached[base_id] = _evaluate(base_id, row, base, sequence, benchmark, now, run)
             result, reason = cached[base_id]
             if result is None:
-                failures[rule['id']][sequence_error if base_id != 'trend_space' and sequence_error else reason] += 1
+                reason = sequence_error or reason
+                rejected['pattern' if reason == '当时序列未满足策略形态' else 'missingEvidence', reason] += 1
                 continue
-            if not all(_condition_matches(result['features'].get(test['field']), test) for test in rule.get('conditions', [])):
-                failures[rule['id']]['自定义条件未满足或所需字段缺失'] += 1
+            conditions, exclusions = rule.get('conditions', []), rule.get('exclusions', [])
+            if any(number(result['features'].get(test['field'])) is None for test in conditions + exclusions):
+                rejected['missingEvidence', '自定义条件或排除条件所需字段缺失'] += 1
                 continue
-            exclusions = rule.get('exclusions', [])
-            if any(number(result['features'].get(test['field'])) is None or
-                   _condition_matches(result['features'].get(test['field']), test) for test in exclusions):
-                failures[rule['id']]['命中排除条件或排除条件所需字段缺失'] += 1
+            if not all(_condition_matches(result['features'].get(test['field']), test) for test in conditions):
+                rejected['pattern', '自定义条件未满足'] += 1
+                continue
+            if any(_condition_matches(result['features'].get(test['field']), test) for test in exclusions):
+                rejected['pattern', '命中自定义排除条件'] += 1
                 continue
             sort_field = (rule.get('rankBy') or {}).get('field', 'score')
             value = number(result['features'].get(sort_field))
             if value is None:
-                failures[rule['id']]['自定义排序字段缺失'] += 1
+                rejected['missingEvidence', '自定义排序字段缺失'] += 1
                 continue
             evaluated[rule['id']].append((row, result, value))
     matches, channels, ranked = {}, [], []
@@ -468,11 +530,24 @@ def build_strategy_publication(run, strategy_id='all', custom_rules=(), top_n=5)
                      for test in rule.get('conditions', []) + rule.get('exclusions', [])},
                     'frozen-scan', run['generatedAt'])]
             matches.setdefault(row['code'], {'row': row, 'matches': []})['matches'].append(match)
-        missing = failures[rule['id']]
+        rejected = failures[rule['id']]
+        missing = Counter()
+        diagnostics = {'candidateCount': len(candidates), 'matchedCount': len(values)}
+        for group, field in (('missingEvidence', 'missingEvidenceCount'), ('eligibility', 'eligibilityRejectedCount'),
+                             ('pattern', 'patternRejectedCount'), ('unclassified', 'unclassifiedCount')):
+            reasons = {reason: count for (category, reason), count in rejected.items() if category == group}
+            diagnostics[field] = sum(reasons.values())
+            diagnostics[group + 'Reasons'] = reasons
+            missing.update(reasons)
+        timed_rule = rule.get('baseStrategy', rule['id']) in ('theme_lead', 'divergence_strength', 'countertrend_leader')
+        if timed_rule:
+            diagnostics.update(windowReady=window_ready, earliestEligibleAt=decision_window['earliestEligibleAt'])
         reason = missing.most_common(1)[0][0] if missing else '本轮没有可用候选'
+        if timed_rule and not window_ready:
+            reason = waiting_reason
         channels.append({'id': rule['id'], 'name': rule['name'], 'version': rule['version'],
                          'status': 'matched' if values else 'no_matches', 'count': len(values),
-                         'reason': '' if values else reason, 'exclusions': dict(missing)})
+                         'reason': '' if values else reason, 'exclusions': dict(missing), 'diagnostics': diagnostics})
     selected = []
     limit = max(0, min(5, int(top_n)))
     for depth in range(max((len(codes) for codes in ranked), default=0)):

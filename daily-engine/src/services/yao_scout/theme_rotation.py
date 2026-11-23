@@ -455,6 +455,24 @@ def build_theme_board(packet, now, history=None, feedback=None):
             or any(not re.fullmatch(r'BK\d{4}' if packet.get('source') == SOURCE else r'gn_[A-Za-z0-9_]+', tid) for tid in ids)):
         board['gaps'].append('题材目录、独立来源或可知时间不完整；不使用行业兜底')
         return board
+    # A complete constituent list is a fact about membership. Ranking a concept
+    # by current performance has an independent, market-wide coverage requirement.
+    board['peerGroups'] = []
+    for row in rows:
+        membership = (packet.get('members') or {}).get(row['id']) or {}
+        received = _at(membership.get('knownAt'))
+        known = _at(membership.get('membershipKnownAt', membership.get('knownAt')))
+        members = membership.get('rows') or []
+        codes = [item.get('code') for item in members if isinstance(item, dict)]
+        if (membership.get('complete') is not True or membership.get('source') != packet['source']
+                or not known or not received or not (known <= received <= known_at <= now)
+                or known.date() != now.date() or not row.get('name')
+                or membership.get('expectedCount') != len(codes) or len(codes) != len(members)
+                or len(codes) < 4 or any(not isinstance(code, str) or not re.fullmatch(r'\d{6}', code) for code in codes)
+                or len(set(codes)) != len(codes)):
+            continue
+        board['peerGroups'].append({'id': row['id'], 'name': row['name'], 'memberCodes': sorted(codes),
+            'source': membership.get('membershipSource') or membership['source'], 'sourceTime': known.isoformat()})
     valid = []
     for row in rows:
         values = [_number(row.get(key)) for key in ('changePct', 'amount', 'upCount', 'downCount', 'flatCount')]

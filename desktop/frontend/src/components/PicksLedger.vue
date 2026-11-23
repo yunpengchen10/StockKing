@@ -5,7 +5,7 @@ import { ledgerPercent, ledgerPrice, ledgerSigned, priceObservationPercent, stat
 import { withRecordReadTimeout } from '../utils/recordRead.mjs'
 import { learningTimeline, learningTaskLabel } from '../utils/learningStatus.mjs'
 import { dailyObservationRows, dailyObservationCategory, dailyObservationStatus, settlementHealthSummary } from '../utils/recommendationQuality.mjs'
-import { shanghaiDate, formatStrategyEvidence } from '../utils/pickLedger.mjs'
+import { shanghaiDate, formatStrategyEvidence, channelAssessment, channelWindowNote } from '../utils/pickLedger.mjs'
 
 // Keep historical filters, but follow the displayed persisted scan in current mode.
 const props = defineProps({ mode: { type: String, required: true }, active: { type: Boolean, default: true }, refreshToken: { type: Number, default: 0 }, recordsView: { type: String, default: 'current' }, displayRunId: { type: String, default: '' }, displayAsOf: { type: String, default: '' }, publication: { type: Object, default: null }, displayedStocks: { type: Array, default: null }, reviewFilter: { type: Object, default: null } })
@@ -13,6 +13,7 @@ defineEmits(['open-chart', 'open-snapshot', 'open-review'])
 const date = ref(''), symbol = ref(''), version = ref(''), includeControls = ref(false)
 const recordsScope = ref(props.recordsView === 'history' ? 'history' : 'current')
 const channelFilter = ref('')
+const countEveryAppearance = ref(false)
 const currentRecords = computed(() => props.mode === 'records' && recordsScope.value === 'current')
 const loading = ref(false), error = ref(''), payload = ref({ items: [] })
 const visibleGroupCount = ref(30)
@@ -30,8 +31,11 @@ const channelChoices = computed(() => {
   return [...choices.entries()]
 })
 const outcomeGroups = computed(() => (payload.value.strategyOutcomes?.groups || [])
-  .filter(group => !channelFilter.value || channelKey(group) === channelFilter.value))
-function rate(count, observed) { return observed ? (100 * count / observed).toFixed(1) + '%' : '—' }
+  .filter(group => !channelFilter.value || channelKey(group) === channelFilter.value)
+  .map(group => ({ ...group, sample: (!countEveryAppearance.value && group.firstPerStockDay) || group })))
+function rate(count, observed) {
+  return observed ? `${count}/${observed}（${(100 * count / observed).toFixed(1)}%）` : '—'
+}
 const publications = computed(() => {
   if (props.mode !== 'records') return []
   const saved = savedRounds.value
@@ -202,10 +206,16 @@ onBeforeUnmount(() => { disposed = true; requestId++; stopQuoteUpdates(); quoteL
         <p v-if="currentRecords" class="ledger-note">与精选同步 · 当前查看轮次 {{ displayRunId || '尚无已发布轮次' }}</p>
         <p v-else class="ledger-note">按发布时间查看各轮推荐，轮内顺序沿用首页排名。</p>
         <details v-if="!currentRecords && outcomeGroups.length" class="strategy-review">
-          <summary>比较各打法的次日表现</summary>
-          <p class="ledger-note">每次正式发布的一只股票计一次。同股命中多个打法时，各计入对应打法。按下一交易日已核验收盘价相对推荐价计算，未到期及缺价样本单列。以下为已发布样本的历史表现。</p>
-          <div class="review-table-wrap"><table class="review-table"><thead><tr><th>打法 / 版本</th><th>已核验 / 已推荐</th><th>待核验</th><th>上涨</th><th>涨幅 ≥5%</th><th>跌幅 ≥5%</th></tr></thead><tbody>
-            <tr v-for="group in outcomeGroups" :key="channelKey(group)"><td>{{ group.name }} · {{ group.version }}</td><td>{{ group.observed }} / {{ group.total }}</td><td>{{ group.total - group.observed }}</td><td>{{ rate(group.up, group.observed) }}</td><td>{{ rate(group.bigUp, group.observed) }}</td><td>{{ rate(group.bigDown, group.observed) }}</td></tr>
+          <summary>比较各打法的次日价格变化</summary>
+          <p class="ledger-note">包含手动和定时发布，按各打法及版本分别统计，同股可出现在多个打法中。价格变化从归档参考价算至下一交易日未复权收盘价，盘前记录可能采用前收盘价。比例仅计入已核验样本，未计成交限制和费用。信号日少时，结果容易受单日行情影响。</p>
+          <n-checkbox v-if="outcomeGroups.some(group => group.firstPerStockDay)" v-model:checked="countEveryAppearance">按每次发布计数（包含同日重复股票）</n-checkbox>
+          <div class="review-table-wrap"><table class="review-table"><thead><tr><th>打法 / 版本</th><th>已核验 / 样本数</th><th>待核验</th><th>上涨占比</th><th>涨幅 ≥5%</th><th>跌幅 ≥5%</th></tr></thead><tbody>
+            <tr v-for="group in outcomeGroups" :key="JSON.stringify([group.id, group.version, group.baseId, group.baseVersion])">
+              <td>{{ group.name }} · {{ group.version }}<small v-if="group.baseId">基础打法 {{ group.baseName || group.baseId }} · {{ group.baseVersion || '版本未记录' }}</small><small>{{ group.firstPerStockDay && !countEveryAppearance ? '同股同日取首次发布' : '逐条发布，含重复股票' }}</small></td>
+              <td>{{ group.sample.observed }} / {{ group.sample.total }}<small v-if="group.sample.observedDays != null">覆盖 {{ group.sample.observedDays }} 个已核验信号日</small><small v-if="!group.sample.observed">暂无已核验样本</small></td>
+              <td v-if="group.sample.notDue != null">未到期 {{ group.sample.notDue }}<small>已到期价格待核验 {{ group.sample.missingEvidence }}</small><small v-if="group.sample.calendarPending">交易日历待核验 {{ group.sample.calendarPending }}</small></td><td v-else>{{ group.total - group.observed }}</td>
+              <td>{{ rate(group.sample.up, group.sample.observed) }}</td><td>{{ rate(group.sample.bigUp, group.sample.observed) }}</td><td>{{ rate(group.sample.bigDown, group.sample.observed) }}</td>
+            </tr>
           </tbody></table></div>
         </details>
         <p v-if="quotesLoading" class="ledger-note" role="status">正在更新报价…</p>
@@ -215,7 +225,13 @@ onBeforeUnmount(() => { disposed = true; requestId++; stopQuoteUpdates(); quoteL
             <header><div><b>扫描 {{ time(round.asOf) }}</b><span v-if="round.publishedAt">发布 {{ time(round.publishedAt) }}</span><span v-else-if="round.recordedAt">补录 {{ time(round.recordedAt) }}</span></div><n-button size="small" secondary @click="$emit('open-snapshot', round.runId)">查看该轮精选</n-button></header>
             <p class="ledger-note"><template v-if="typeof round.official === 'boolean'">{{ round.official ? '定时扫描' : '手动扫描' }} · </template><template v-if="round.scanSlot">{{ round.scanSlot }} · </template>{{ round.strategyName || '历史轮次未记录打法' }} · {{ round.version }}</p>
             <details v-if="round.ruleSnapshots?.length" class="frozen-rules"><summary>查看本轮规则与通道结果</summary>
-              <p v-for="channel in round.channels" :key="channelKey(channel)">{{ channel.name }} · {{ channel.version }} · {{ channel.reason || ('命中 ' + channel.count + ' 只') }}</p>
+              <div v-for="channel in round.channels" :key="channelKey(channel)">
+                <p>{{ channel.name }} · {{ channel.version }} · {{ channelAssessment(channel) || ('命中 ' + channel.count + ' 只') }}</p>
+                <p v-if="channelWindowNote(channel, round, time)">{{ channelWindowNote(channel, round, time) }}</p>
+                <details v-if="Object.keys(channel.exclusions || {}).length"><summary>查看未入选原因</summary>
+                  <p v-for="(count, reason) in channel.exclusions" :key="reason">{{ reason }} · {{ count }} 只</p>
+                </details>
+              </div>
               <details v-for="rule in round.ruleSnapshots" :key="channelKey(rule)"><summary>{{ rule.name }} · {{ rule.version }} 规则原文</summary><pre>{{ JSON.stringify(rule, null, 2) }}</pre></details>
             </details>
             <p v-if="!round.items.length" class="ledger-note">{{ channelFilter && !currentRecords ? '本轮该打法没有进入正式推荐名单的股票。' : '本轮发布了空名单。' }}</p>

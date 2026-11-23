@@ -1,5 +1,6 @@
 """Point-in-time market paths for channel rules, in completed-minute end time."""
 from datetime import datetime, timedelta
+from math import isfinite
 import re
 from time import monotonic
 
@@ -41,7 +42,53 @@ def archived_path(code, rows, cutoff):
         boundary = cutoff.replace(hour=15, minute=0)
     if (boundary - last).total_seconds() > 120:
         return {}
-    return _path(points, ' / '.join(sorted(sources)))
+    return {**_path(points, ' / '.join(sorted(sources))), 'code': code}
+
+
+def prefer_strategy_path(archived, provider, cutoff):
+    """Select one evidenced path; never splice prices, units or sources."""
+    cutoff = _datetime(cutoff)
+    if archived and provider and archived.get('code') and provider.get('code') and archived['code'] != provider['code']:
+        return {}
+    if cutoff.weekday() >= 5 or (cutoff.hour, cutoff.minute) <= (9, 30):
+        return {}
+    afternoon = cutoff.hour >= 13
+    boundary = min(cutoff, cutoff.replace(hour=15 if afternoon else 11, minute=0 if afternoon else 30,
+                                         second=0, microsecond=0))
+    session = bar_session(boundary)
+    if not session:
+        return {}
+    options = []
+    for packet in (archived, provider):
+        if not packet or not packet.get('source') or packet.get('status', 'observed') != 'observed':
+            continue
+        try:
+            points = []
+            for point in packet.get('points') or []:
+                end = _datetime(point['sourceTime'])
+                price = float(point['price'])
+                if (end.date() == cutoff.date() and bar_session(end) == session and end <= boundary
+                        and isfinite(price) and price > 0):
+                    if points and end <= points[-1][0]:
+                        raise ValueError('duplicate or out of order')
+                    if points and (end - points[-1][0]).total_seconds() > 120:
+                        points.clear()
+                    points.append((end, point))
+        except (KeyError, ValueError, TypeError, OverflowError):
+            continue
+        if not points or (boundary - points[-1][0]).total_seconds() > 120:
+            continue
+        points = points[-35:]
+        eligible = len(points) >= 12 and (points[-1][0] - points[0][0]).total_seconds() >= 600
+        activity = any(packet.get(key + 'Kind') == 'interval' and packet.get(key + 'Unit') == unit
+                       and all(isinstance(p.get(key), (float, int)) and isfinite(p[key]) and p[key] >= 0
+                               for _, p in points[1:]) for key, unit in [('amount', 'CNY'), ('volume', 'shares')])
+        previous = packet.get('previousClose')
+        verified_index_close = (packet.get('code') == '000300' and isinstance(previous, (int, float))
+                                and isfinite(previous) and previous > 0)
+        quality = (eligible, verified_index_close, points[-1][0], activity, len(points))
+        options.append((quality, {**packet, 'points': [p for _, p in points], 'sourceTime': points[-1][0].isoformat()}))
+    return max(options, key=lambda item: item[0])[1] if options else {}
 
 
 def provider_path(payload, symbol, cutoff):
@@ -82,19 +129,20 @@ def provider_path(payload, symbol, cutoff):
     return path
 
 
-def fetch_strategy_paths(codes, board, cutoff, archived, deadline):
+def fetch_strategy_paths(codes, board, cutoff, archived, deadline, *, peers_only=False, benchmark=True):
     """Cover the index and representative peers first, then missing candidate paths."""
     from itertools import zip_longest
     candidates = set(codes)
-    themes = [theme for theme in board.get('themes', [])
+    themes = [theme for theme in board.get('peerGroups', board.get('themes', []))
               if candidates.intersection(theme.get('memberCodes') or [])]
-    themes.sort(key=lambda theme: (not theme.get('selected'), str(theme.get('id'))))
+    selected = set((board.get('selection') or {}).get('selectedIds', []))
+    themes.sort(key=lambda theme: (not (theme.get('selected') or theme.get('id') in selected), str(theme.get('id'))))
     peers = [sorted(set(str(code) for code in theme.get('memberCodes', ()))) for theme in themes]
     # Interleave groups in stable membership order. Selection is independent of returns.
     first_peers = [code for group in zip_longest(*(members[:8] for members in peers))
                    for code in group if code]
-    symbols = ['sh000300']
-    ordered = (code for pair in zip_longest(codes, first_peers) for code in pair if code)
+    symbols = ['sh000300'] if benchmark else []
+    ordered = first_peers if peers_only else (code for pair in zip_longest(codes, first_peers) for code in pair if code)
     for code in dict.fromkeys(ordered):
         if not re.fullmatch(r'(60|68|00|30)\d{4}', code) or code in archived:
             continue
@@ -111,7 +159,7 @@ def fetch_strategy_paths(codes, board, cutoff, archived, deadline):
 
     results, _ = bounded_fetch_map(fetch, symbols, workers=8, timeout=max(0, deadline-monotonic()))
     series = dict(results)
-    benchmark = series.pop('sh000300', {}) or {'status': 'unavailable', 'code': '000300', 'name': '沪深300'}
-    return {'cutoffAt': cutoff.isoformat(), 'benchmark': benchmark,
-            'providerPlanned': len(symbols) - 1, 'providerObserved': sum(bool(path) for path in series.values()),
+    index_path = series.pop('sh000300', {}) or {'status': 'unavailable', 'code': '000300', 'name': '沪深300'}
+    return {'cutoffAt': cutoff.isoformat(), 'benchmark': index_path,
+            'providerPlanned': len(symbols) - int(benchmark), 'providerObserved': sum(bool(path) for path in series.values()),
             'stocks': {symbol[2:]: path for symbol, path in series.items() if path}}

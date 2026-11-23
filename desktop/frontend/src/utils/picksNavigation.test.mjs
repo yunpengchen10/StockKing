@@ -26,7 +26,8 @@ test('channel filtering uses frozen hits and keeps both channel ranks, source an
   for (const [i, row] of round.items.entries()) row.strategyMatches = (i ? channels.slice(0, 1) : channels)
     .map(match => ({ ...match, reasons: ['当时触发'], evidence: [{ label: '分钟成交额', value: 900, unit: '元', source: '归档' }] }))
   const response = { ...records(round, legacy), strategyOutcomes: { groups: [
-    { ...channels[1], total: 2, observed: 1, up: 1, bigUp: 0, bigDown: 0 }] } }
+    { ...channels[1], total: 3, observed: 2, up: 1, bigUp: 0, bigDown: 0, notDue: 1, missingEvidence: 0,
+      firstPerStockDay: { total: 2, observed: 1, up: 1, bigUp: 0, bigDown: 0, notDue: 1, missingEvidence: 0, observedDays: 1 } }] } }
   const mount = mountLedger({ GetStockKingRecommendationHistory: async () => structuredClone(response),
     GetStockKingRecordQuotes: async () => ({ quotes: {} }) })
   try {
@@ -39,6 +40,9 @@ test('channel filtering uses frozen hits and keeps both channel ranks, source an
     assert.equal(state.publications[0].items[0].price, 10)
     assert.equal(state.payload.items[0].items.length, 2)
     for (const label of ['定时扫描', '趋势空间 · 通道第 2 名', '逆势领涨 · 通道第 1 名', '分钟成交额', '100.0%', '900元']) assert.ok(mount.text().includes(label), label)
+    assert.match(mount.text(), /同股同日取首次发布.*覆盖 1 个已核验信号日.*未到期 1.*1\/1（100.0%）/s)
+    state.countEveryAppearance = true; await flush()
+    assert.match(mount.text(), /逐条发布，含重复股票.*1\/2（50.0%）/s)
     assert.doesNotMatch(mount.text(), /已发布600002|已发布600003/)
   } finally { mount.dispose() }
 })

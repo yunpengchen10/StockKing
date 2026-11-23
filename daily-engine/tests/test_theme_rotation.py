@@ -38,6 +38,23 @@ def test_market_rank_then_select_three_complete_mainlines():
     assert '不是指数' in board['relativeStrengthMeaning']
 
 
+def test_low_catalogue_quote_coverage_preserves_only_verified_membership_for_intraday_peers():
+    data = packet()
+    for row in data['rows']:
+        row['changePct'] = None
+    data['members']['BK1001']['knownAt'] = (NOW + timedelta(seconds=1)).isoformat()
+    data['members']['BK1002']['membershipKnownAt'] = (NOW - timedelta(days=1)).isoformat()
+    data['members']['BK1003']['complete'] = False
+    data['members']['BK1004']['rows'][0] = data['members']['BK1004']['rows'][1]
+    data['members']['BK1005']['source'] = 'industry'
+    board = tr.build_theme_board(data, NOW)
+    assert board['status'] == 'unavailable' and not board['themes']
+    assert board['selection']['selectedIds'] == []
+    group, = board['peerGroups']
+    assert group['id'] == 'BK1000' and group['sourceTime'] == NOW.isoformat()
+    assert group['source'] == tr.SOURCE and len(group['memberCodes']) == 10
+
+
 @pytest.mark.parametrize('change', ['missing_time', 'old', 'future', 'industry', 'incomplete', 'duplicate', 'late_known'])
 def test_bad_time_catalogue_or_industry_never_supplies_theme(change):
     data = packet()

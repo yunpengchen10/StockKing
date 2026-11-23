@@ -93,6 +93,42 @@ def test_divergence_requires_actual_rally_pullback_volume_and_peers():
     assert not build_strategy_publication(run, 'divergence_strength')['items']
 
 
+def test_unranked_peer_groups_work_and_diagnostics_distinguish_missing_evidence_from_rejected_shape():
+    a, b, c, d = [candidate(code) for code in ['600001', '600002', '600003', '600004']]
+    d['currentSignalState'] = 'invalidated'
+    run = run_for([a, b, c, d], {a['code']: (10, 10.2, 10.05, 10.25, 10.4),
+                                 b['code']: (10, 10, 10, 10, 10)})
+    run['themeBoard'] = {'status': 'unavailable', 'themes': [], 'peerGroups': run['themeBoard']['themes']}
+    result = build_strategy_publication(run, 'divergence_strength')
+    channel, = result['channels']
+    assert channel['version'] == '2' and result['items'][0]['code'] == a['code']
+    stats = channel['diagnostics']
+    assert (stats['candidateCount'], stats['matchedCount'], stats['missingEvidenceCount'],
+            stats['eligibilityRejectedCount'], stats['patternRejectedCount']) == (4, 1, 1, 1, 1)
+    assert stats['unclassifiedCount'] == 0
+
+
+@pytest.mark.parametrize(('published', 'first_full'), [('09:20', '09:42'), ('09:40', '09:42'), ('13:07', '13:12')])
+def test_short_session_window_is_pending_without_treating_every_stock_as_a_failed_pattern(published, first_full):
+    run = run_for([candidate('600001')])
+    run['generatedAt'] = f'2026-11-19T{published}:00+08:00'
+    run.pop('strategyMarketEvidence')
+    channel, = build_strategy_publication(run, 'divergence_strength')['channels']
+    stats = channel['diagnostics']
+    assert stats['windowReady'] is False and stats['earliestEligibleAt'][11:16] == first_full
+    assert '分钟点' in channel['reason']
+    assert stats['missingEvidenceCount'] == 1 and stats['patternRejectedCount'] == 0
+
+
+def test_morning_cutoff_cannot_supply_an_early_afternoon_publication():
+    run = run_for([candidate('600001')])
+    run['generatedAt'] = '2026-11-19T13:03:00+08:00'
+    run['strategyMarketEvidence'].update(cutoffAt='2026-11-19T11:30:00+08:00', windowReady=True)
+    channel, = build_strategy_publication(run, 'divergence_strength')['channels']
+    assert channel['diagnostics']['windowReady'] is False
+    assert channel['diagnostics']['earliestEligibleAt'] == '2026-11-19T13:12:00+08:00'
+
+
 def test_theme_lead_requires_catalyst_and_later_peer_expansion():
     row = candidate('600001')
     run = run_for([row], {row['code']: (10, 10.2, 10.21, 10.3, 10.4)})

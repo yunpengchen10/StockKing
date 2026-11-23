@@ -17,6 +17,7 @@ from src.services.yao_scout.v11_factors import SCORE_VERSION, score_v11
 from src.services.yao_scout.minute_history import bounded_fetch_map
 from src.services.yao_scout.local_algorithm import algorithm_contract, is_entry_eligible
 from src.services.yao_scout.primary_policy import evaluate_primary_admission, policy_contract
+from src.services.yao_scout.strategy_channels import PARAMETERS, strategy_window
 
 
 def fund_collection_order(codes, intraday):
@@ -39,6 +40,19 @@ def allocate_profile_candidates(ordered, profile, limit):
     from .decision_policy import allocate_portfolio
     allocation = allocate_portfolio([row for row in ordered if is_entry_eligible(row, profile)])
     return allocate_portfolio(allocation['candidates'][:max(0, min(5, int(limit)))])
+
+
+def _merge_strategy_evidence(target, incoming, cutoff):
+    from .strategy_market import prefer_strategy_path
+    for code, path in incoming.get('stocks', {}).items():
+        best = prefer_strategy_path(target['stocks'].get(code), path, cutoff)
+        if best:
+            target['stocks'][code] = best
+    best_index = prefer_strategy_path(target.get('benchmark'), incoming.get('benchmark'), cutoff)
+    if best_index:
+        target['benchmark'] = best_index
+    for key in ('providerPlanned', 'providerObserved'):
+        target[key] = target.get(key, 0) + incoming.get(key, 0)
 
 
 class LocalOpportunityService(DailyOpportunityService):
@@ -482,6 +496,8 @@ class LocalOpportunityService(DailyOpportunityService):
         if opening_mode:
             from .premarket import build_premarket_candidates
             from src.services.akshare_context import AkshareContextProvider, for_stock
+            if self.opportunity_research:
+                run['strategyMarketEvidence'] = strategy_window(objective_at)
             # The opening path has no minute, sector-minute or fund-minute I/O.
             # Those windows do not yet exist and cannot confirm an auction.
             stage('opening_context', 55, '正在核验昨夜结构与已披露风险，准备集合竞价条件推荐')
@@ -759,7 +775,26 @@ class LocalOpportunityService(DailyOpportunityService):
                     'reasonCodes':['minute_provider_failed'],
                     'gaps':['分钟行情未取得（'+type(exc).__name__+'）；不以全天涨幅/快照量比代替即时信号']}
         stage('minute_evidence', 60, '正在刷新已完成分钟；历史缺口交由盘后归档补齐')
-        intraday = dict(fetch_batch('minute_evidence', minutes_for, queued, 30, deadline_aware=True))
+        from .strategy_market import fetch_strategy_paths
+        strategy_market = {**strategy_window(minute_cutoff), 'stocks': {}, 'benchmark': {}}
+        collect_paths = (self.opportunity_research and strategy_market['windowReady']
+                         and self.minute_fetcher is None and software_market.available
+                         and getattr(self, '_strategy_context', {}).get('id', 'all') != 'trend_space')
+        board = run.get('themeBoard') or {}
+        # Fetch independent index and peer observations while candidate minute bars
+        # are loading. Both feeds use the already frozen cutoff and delivery budget.
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix='strategy-peer-paths') as pool:
+            peer_job = None
+            if collect_paths:
+                deadline = monotonic() + budget_for('strategy_peer_paths', 12)
+                peer_job = pool.submit(fetch_strategy_paths, codes, board, minute_cutoff, {}, deadline,
+                                       peers_only=True)
+            intraday = dict(fetch_batch('minute_evidence', minutes_for, queued, 30, deadline_aware=True))
+            if peer_job is not None:
+                try:
+                    _merge_strategy_evidence(strategy_market, peer_job.result(), minute_cutoff)
+                except (ValueError, TypeError, OSError) as exc:
+                    strategy_market['peerCollectionError'] = type(exc).__name__
         quality['minute_refresh_count'] = len(intraday)
         for code in codes:
             intraday.setdefault(code, {'metrics': {}, 'requestedCutoffAt':minute_cutoff.isoformat(),
@@ -838,7 +873,8 @@ class LocalOpportunityService(DailyOpportunityService):
         shared_evidence_deadline = monotonic()+shared_evidence_budget
         paths = {code: packet.pop('strategyMinutePath') for code, packet in intraday.items()
                  if packet.get('strategyMinutePath')}
-        strategy_market = {'cutoffAt': minute_cutoff.isoformat(), 'stocks': {}, 'benchmark': {}}
+        if self.opportunity_research and strategy_market['windowReady']:
+            _merge_strategy_evidence(strategy_market, {'stocks': paths}, minute_cutoff)
         quality['parallelEvidenceCollection'] = {'enabled': True,
             'sharedCutoffAt': minute_cutoff.isoformat(), 'stageTimingsMs': {},
             'sharedDeadlineAt': (self.clock()+timedelta(seconds=shared_evidence_budget)).isoformat(),
@@ -854,21 +890,22 @@ class LocalOpportunityService(DailyOpportunityService):
                 quality['parallelEvidenceCollection']['stageTimingsMs'][name] = round((monotonic()-began)*1000)
         with ThreadPoolExecutor(max_workers=3, thread_name_prefix='scan-aligned-evidence') as pool:
             market_job = None
-            if (self.opportunity_research and self.minute_fetcher is None and software_market.available
-                    and getattr(self, '_strategy_context', {}).get('id', 'all') != 'trend_space'):
-                from .strategy_market import fetch_strategy_paths
-                market_job = pool.submit(fetch_strategy_paths, codes, run.get('themeBoard') or {}, minute_cutoff,
-                                         paths, min(shared_evidence_deadline, monotonic()+10))
+            if collect_paths:
+                covered = {code for code, path in strategy_market['stocks'].items()
+                           if len(path['points']) >= PARAMETERS['minimumPoints']}
+                index = strategy_market['benchmark']
+                need_index = len(index.get('points', ())) < PARAMETERS['minimumPoints'] or not index.get('previousClose')
+                market_job = pool.submit(fetch_strategy_paths, codes, board, minute_cutoff, covered,
+                                         min(shared_evidence_deadline, monotonic()+10), benchmark=need_index)
             fund_job = pool.submit(collect_parallel, 'fund_evidence', funds_for, fund_codes,
                                    40 if self.opportunity_research else 20, 8)
             sector_job = pool.submit(collect_parallel, 'sector_evidence', sectors_for, [None], 40, 1)
             sector_packets, fund_packets = sector_job.result(), fund_job.result()
             if market_job is not None:
                 try:
-                    strategy_market = market_job.result()
+                    _merge_strategy_evidence(strategy_market, market_job.result(), minute_cutoff)
                 except (ValueError, TypeError, OSError) as exc:
                     strategy_market['collectionError'] = type(exc).__name__
-        strategy_market['stocks'].update(paths)
         if self.opportunity_research:
             run['strategyMarketEvidence'] = strategy_market
         with sector_lock:

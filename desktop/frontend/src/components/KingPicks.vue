@@ -11,7 +11,7 @@ import { entryExecutionSummary, primaryReadinessSummary } from '../utils/recomme
 import { explainPick, PICK_BRANCHES, isEvidenceRuleVersion } from '../utils/pickExplain.mjs'
 import { createPicksRefreshController, readDisplayedPicks, saveDisplayedPicks, selectDisplayedPicks } from '../utils/picksRefresh.mjs'
 import { withRecordReadTimeout } from '../utils/recordRead.mjs'
-import { nextDayQueueLabel, nextDayTouchLabel, savedRecommendationSummary, primaryRecommendationPicks, primaryRecommendationState, primaryAdmissionReasons, marketBreadthSummary, firstRecommendationEvidence, isDailyPrimaryRun, dailyObservationPicks, formatStrategyEvidence } from '../utils/pickLedger.mjs'
+import { nextDayQueueLabel, nextDayTouchLabel, savedRecommendationSummary, primaryRecommendationPicks, primaryRecommendationState, primaryAdmissionReasons, marketBreadthSummary, firstRecommendationEvidence, isDailyPrimaryRun, dailyObservationPicks, formatStrategyEvidence, channelAssessment, channelWindowNote } from '../utils/pickLedger.mjs'
 import { premarketDisplayState, premarketText, premarketQuoteState, premarketPlanLabel } from '../utils/premarket.mjs'
 import { opportunityDisplay, opportunityRecommendations } from '../utils/opportunityDisplay.mjs'
 import { themeBoardDisplay, themeFeedbackDisplay, marketBriefDisplay, themePercent } from '../utils/themeDisplay.mjs'
@@ -826,7 +826,17 @@ onDeactivated(() => {
     <section v-if="viewMode === 'adaptive' && (!restoring || viewingHistory)" class="focus-stocks shortlist" aria-label="上涨潜力精选">
       <div class="theme-section-heading"><div><h3>上涨潜力精选</h3>
         <p v-if="publication">本轮 {{ rankedPicks.length }} 只 · 扫描于 {{ formatTime(publication.asOf) }}<template v-if="publication.publishedAt"> · 发布于 {{ formatTime(publication.publishedAt) }}</template><template v-else-if="publication.recordedAt"> · 补录于 {{ formatTime(publication.recordedAt) }}</template></p><p v-if="publication?.strategyName">本轮打法：{{ publication.strategyName }} · v{{ publication.strategyVersion }}</p></div></div>
-      <div v-if="displayedChannels.length" class="strategy-channels" aria-label="本轮各打法结果"><article v-for="channel in displayedChannels" :key="channel.id"><b>{{ channel.name }} · v{{ channel.version }}</b><span>已推荐 {{ channel.publishedCount }} 只</span><small v-if="channel.count > channel.publishedCount">本轮规则共命中 {{ channel.count }} 只</small><p v-if="channel.reason">{{ channel.reason }}</p><p v-else-if="!channel.count">本轮没有符合该打法的股票。</p></article></div>
+      <div v-if="displayedChannels.length" class="strategy-channels" aria-label="本轮各打法结果">
+        <article v-for="channel in displayedChannels" :key="channel.id">
+          <b>{{ channel.name }} · v{{ channel.version }}</b><span>已推荐 {{ channel.publishedCount }} 只</span>
+          <small v-if="!channel.diagnostics && channel.count > channel.publishedCount">本轮规则共命中 {{ channel.count }} 只</small>
+          <p v-if="channelAssessment(channel)">{{ channelAssessment(channel) }}</p>
+          <p v-if="channelWindowNote(channel, publication, formatTime)">{{ channelWindowNote(channel, publication, formatTime) }}</p>
+          <details v-if="Object.keys(channel.exclusions || {}).length"><summary>查看未入选原因</summary>
+            <p v-for="(count, reason) in channel.exclusions" :key="reason">{{ reason }} · {{ count }} 只</p>
+          </details>
+        </article>
+      </div>
       <div v-if="rankedPicks.length" class="focus-list">
         <article v-for="stock in rankedPicks" :key="stock.code" class="focus-stock">
           <div class="focus-stock-heading"><div><span class="pick-rank">{{ stock.rank === 1 ? '首选' : '第 ' + stock.rank + ' 名' }}</span><strong>{{ stock.name }}</strong><code>{{ stock.code }}</code></div><n-button size="small" secondary @click="openKline(stock)">查看走势</n-button></div>

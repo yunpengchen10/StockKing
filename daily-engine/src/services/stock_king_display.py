@@ -276,7 +276,7 @@ def _display_response(payload: dict[str, Any]) -> dict[str, Any]:
         shown['marketBrief'] = {**brief, 'focusStocks': focus}
     if isinstance(run.get('themeBoard'), dict):
         board = run['themeBoard']
-        shown['themeBoard'] = {key: value for key, value in board.items() if key != 'themes'}
+        shown['themeBoard'] = {key: value for key, value in board.items() if key not in {'themes', 'peerGroups'}}
         shown['themeBoard']['themes'] = [{key: value for key, value in theme.items()
             if key not in {'memberQuotes', 'memberCodes'}} for theme in board.get('themes', [])]
     if isinstance(run.get('opportunityChannels'), dict):
