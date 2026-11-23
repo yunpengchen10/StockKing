@@ -141,6 +141,76 @@ def test_theme_lead_requires_catalyst_and_later_peer_expansion():
     assert not build_strategy_publication(run, 'theme_lead')['items']
 
 
+def test_theme_lead_checks_each_group_without_borrowing_another_groups_catalyst():
+    row = candidate('600001')
+    run = run_for([row], {row['code']: (10, 10.2, 10.21, 10.3, 10.4)})
+    # The smaller '通信' group spreads only after the stock's first move.
+    dense_codes = ['600201', '600202', '600203', '600204']
+    dense = {'id': 'gn_finance', 'name': '参股金融', 'memberCodes': [row['code'], *dense_codes], 'sourceTime': STAMP}
+    run['themeBoard']['themes'].append(dense)
+    run['strategyMarketEvidence']['stocks'].update({code: series((10, 10.1, 10.1, 10.2, 10.3)) for code in dense_codes})
+    event = {'id': 'ths-event:1', 'name': '通信 / 算力', 'source': 'official-news',
+             'catalyst': '具体题材事件', 'leaders': [row['code']], 'eventSourceTime': '2026-11-19T10:00:00+08:00'}
+    run['marketBrief'] = {'mainlines': [event]}
+    result = build_strategy_publication(run, 'theme_lead')
+    channel, = result['channels']
+    assert channel['count'] == 1 and channel['version'] == '3'
+    match, = result['items'][0]['strategyMatches']
+    evidence = {value['label']: value['value'] for value in match['evidence']}
+    assert evidence['核验题材'] == {'id': 'theme-1', 'name': '通信'}
+    assert evidence['同行股票'] == ['600101', '600102', '600103']
+    assert evidence['已关联题材催化'] == event['catalyst']
+    run['themeBoard']['themes'].reverse()
+    assert build_strategy_publication(run, 'theme_lead') == result
+    # New packets carry the event's full explicit list, independently of its short title.
+    event.update(name='甲 / 乙', themeNames=['甲', '乙', '通信'])
+    assert build_strategy_publication(run, 'theme_lead') == result
+    # A similar name, display-title collision, or event ID cannot link a theme.
+    event.update(name='通信', id='theme-1', themeNames=['通信设备'])
+    assert not build_strategy_publication(run, 'theme_lead')['items']
+    event['themeNames'] = []
+    assert not build_strategy_publication(run, 'theme_lead')['items']
+    del event['themeNames']
+    # Now only the dense group has the event, and only 通信 has the shape.
+    event['name'] = dense['name']
+    rejected = build_strategy_publication(run, 'theme_lead')
+    assert not rejected['items']
+    assert rejected['channels'][0]['diagnostics']['patternRejectedCount'] == 1
+    event['name'] = '通信'
+    event['eventSourceTime'] = '2026-11-19T10:16:00+08:00'  # after the 10:15 initial move
+    rejected = build_strategy_publication(run, 'theme_lead')
+    assert not rejected['items']
+    assert rejected['channels'][0]['diagnostics']['missingEvidenceCount'] == 1
+    # Other bases still use the highest-coverage group when scanning all rules.
+    run['strategyMarketEvidence']['stocks'][row['code']] = series((10, 10.2, 10.05, 10.25, 10.4))
+    for code in dense_codes:
+        run['strategyMarketEvidence']['stocks'][code] = series((10, 10.1, 10.1, 10.2, 9.9))
+    for selection in ('divergence_strength', 'all'):
+        channels = build_strategy_publication(run, selection)['channels']
+        assert next(channel['count'] for channel in channels if channel['id'] == 'divergence_strength') == 0
+
+
+def test_theme_lead_custom_filters_apply_to_each_qualifying_group_once():
+    row = candidate('600001')
+    row['discoveryEvidence'] = {'evidence': {'catalyst': {'disclosureEvidence': [{
+        'code': row['code'], 'positiveCatalyst': True, 'source': 'exchange', 'title': '具体公司公告',
+        'publishedAt': '2026-11-19T10:00:00+08:00', 'availableAt': '2026-11-19T10:01:00+08:00'}]}}}
+    run = run_for([row], {row['code']: (10, 10.2, 10.21, 10.3, 10.4)})
+    dense_codes = ['600201', '600202', '600203', '600204']
+    dense = {'id': 'gn_dense', 'name': '算力', 'memberCodes': [row['code'], *dense_codes], 'sourceTime': STAMP}
+    run['themeBoard']['themes'].append(dense)
+    run['strategyMarketEvidence']['stocks'].update({code: series((10, 9.99, 9.99, 10.1, 10.3)) for code in dense_codes})
+    custom = {'id': 'custom.relative', 'name': '相对涨幅', 'version': '1', 'baseStrategy': 'theme_lead',
+              'enabled': True, 'conditions': [{'field': 'relativeReturnPct', 'op': 'gt', 'value': 2}]}
+    result = build_strategy_publication(run, 'all', [custom])
+    matches = result['items'][0]['strategyMatches']
+    theme_matches = {match['id']: next(e['value']['name'] for e in match['evidence'] if e['label'] == '核验题材')
+                     for match in matches if match['id'] in ('theme_lead', custom['id'])}
+    assert theme_matches == {'theme_lead': '算力', 'custom.relative': '通信'}
+    assert all(channel['count'] == 1 for channel in result['channels'] if channel['id'] in theme_matches)
+    assert result['ruleSnapshots'][-1]['baseRule']['version'] == '3'
+
+
 def test_countertrend_requires_two_distinct_downlegs_weak_market_and_volume():
     row = candidate('600001')
     run = run_for([row], {row['code']: (10, 10.01, 10.02, 10.05, 10.4)})

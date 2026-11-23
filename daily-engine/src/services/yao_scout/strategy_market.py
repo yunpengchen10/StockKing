@@ -6,9 +6,11 @@ from time import monotonic
 
 import requests
 
+from src.services.software_market import SoftwareMarketClient
 from .intraday_evidence import SHANGHAI, _datetime, _normalize, parse_tencent_intraday
-from .minute_history import bar_session, bounded_fetch_map
+from .minute_history import bar_session, bounded_fetch_map, normalize_bars, number
 from .minute_integrity import identity_matches
+from .strategy_channels import PARAMETERS
 
 
 def _path(points, source):
@@ -17,6 +19,12 @@ def _path(points, source):
     return {'status': 'observed', 'source': source, 'sourceTime': points[-1]['sourceTime'],
             'amountKind': 'interval', 'amountUnit': 'CNY', 'volumeKind': 'interval',
             'volumeUnit': 'shares', 'points': points[-35:]}
+
+
+def _has_activity(packet, points):
+    return any(packet.get(key + 'Kind') == 'interval' and packet.get(key + 'Unit') == unit
+               and all(isinstance(p.get(key), (float, int)) and isfinite(p[key]) and p[key] >= 0
+                       for p in points[1:]) for key, unit in [('amount', 'CNY'), ('volume', 'shares')])
 
 
 def archived_path(code, rows, cutoff):
@@ -45,7 +53,7 @@ def archived_path(code, rows, cutoff):
     return {**_path(points, ' / '.join(sorted(sources))), 'code': code}
 
 
-def prefer_strategy_path(archived, provider, cutoff):
+def prefer_strategy_path(archived, provider, cutoff, *, require_activity=False):
     """Select one evidenced path; never splice prices, units or sources."""
     cutoff = _datetime(cutoff)
     if archived and provider and archived.get('code') and provider.get('code') and archived['code'] != provider['code']:
@@ -79,14 +87,14 @@ def prefer_strategy_path(archived, provider, cutoff):
         if not points or (boundary - points[-1][0]).total_seconds() > 120:
             continue
         points = points[-35:]
-        eligible = len(points) >= 12 and (points[-1][0] - points[0][0]).total_seconds() >= 600
-        activity = any(packet.get(key + 'Kind') == 'interval' and packet.get(key + 'Unit') == unit
-                       and all(isinstance(p.get(key), (float, int)) and isfinite(p[key]) and p[key] >= 0
-                               for _, p in points[1:]) for key, unit in [('amount', 'CNY'), ('volume', 'shares')])
+        eligible = (len(points) >= PARAMETERS['minimumPoints']
+                    and (points[-1][0] - points[0][0]).total_seconds() >= PARAMETERS['minimumWindowSeconds'])
+        activity = _has_activity(packet, [p for _, p in points])
         previous = packet.get('previousClose')
         verified_index_close = (packet.get('code') == '000300' and isinstance(previous, (int, float))
                                 and isfinite(previous) and previous > 0)
-        quality = (eligible, verified_index_close, points[-1][0], activity, len(points))
+        quality = (eligible, verified_index_close, require_activity and eligible and activity,
+                   points[-1][0], activity, len(points))
         options.append((quality, {**packet, 'points': [p for _, p in points], 'sourceTime': points[-1][0].isoformat()}))
     return max(options, key=lambda item: item[0])[1] if options else {}
 
@@ -129,7 +137,63 @@ def provider_path(payload, symbol, cutoff):
     return path
 
 
-def fetch_strategy_paths(codes, board, cutoff, archived, deadline, *, peers_only=False, benchmark=True):
+def chart_path(packet, symbol, cutoff):
+    """Read verified, completed bars from the same provider/cache as the chart."""
+    code, market = symbol[2:], int(symbol.startswith('sh'))
+    evidence = packet.get('identity_evidence') or {}
+    source = packet.get('source')
+    if (not source or packet.get('time_semantics') != 'bar_end' or packet.get('adjustment') != 'none'
+            or evidence.get('status') != 'provider_reply_checked' or evidence.get('period') != '1'
+            or any(evidence.get(key + '_code') != code or evidence.get(key + '_market') != market
+                   for key in ('requested', 'response'))
+            or (source == 'tdx-mac' and evidence.get('page_cursor_checked') is not True)):
+        return {}
+    is_index = symbol == 'sh000300'
+    use_volume = not is_index and packet.get('volume_unit') == 'shares'
+    use_amount = not is_index and packet.get('amount_unit') == 'CNY'
+    rows = []
+    for row in packet.get('bars') or []:
+        if (row.get('identity_evidence', evidence) != evidence or row.get('source', source) != source
+                or any(row.get(key) for key in ('corporate_action', 'suspended', 'no_price_limit'))):
+            return {}
+        # Index level is not a traded share price. Its turnover does not supply
+        # an index price or the stock's interval volume.
+        rows.append({**row, 'volume_shares': row.get('volume_shares') if use_volume else None,
+                     'amount_cny': row.get('amount_cny') if use_amount else None})
+    completed = normalize_bars(rows, min(cutoff, _datetime(packet['fetched_at'])))
+    points = [{'sourceTime': end.isoformat(), 'price': row['close'],
+               'amount': row['amount_cny'], 'volume': row['volume_shares']}
+              for end, row in sorted(completed.items()) if end.date() == cutoff.date()]
+    path = _path(points, '软件行情/' + source)
+    if not path:
+        return {}
+    path['code'] = code
+    if is_index:
+        path['name'] = '沪深300'
+        previous = number(packet.get('previous_close'))
+        if (previous and previous > 0 and packet.get('previous_close_date') == cutoff.date().isoformat()
+                and packet.get('previous_close_source')):
+            path.update(previousClose=previous, previousCloseSource=packet['previous_close_source'],
+                        previousCloseDate=packet['previous_close_date'])
+            if packet.get('previous_close_quote_time'):
+                path['previousCloseQuoteTime'] = packet['previous_close_quote_time']
+    return prefer_strategy_path(path, {}, cutoff)
+
+
+def strategy_path_ready(path, *, benchmark=False, require_activity=False):
+    points = path.get('points', [])
+    if len(points) < PARAMETERS['minimumPoints']:
+        return False
+    span = _datetime(points[-1]['sourceTime']) - _datetime(points[0]['sourceTime'])
+    if span.total_seconds() < PARAMETERS['minimumWindowSeconds']:
+        return False
+    if benchmark:
+        return bool(path.get('previousClose'))
+    return not require_activity or _has_activity(path, points)
+
+
+def fetch_strategy_paths(codes, board, cutoff, archived, deadline, *, peers_only=False, benchmark=True,
+                         require_candidate_activity=True):
     """Cover the index and representative peers first, then missing candidate paths."""
     from itertools import zip_longest
     candidates = set(codes)
@@ -152,10 +216,30 @@ def fetch_strategy_paths(codes, board, cutoff, archived, deadline, *, peers_only
         remaining = deadline - monotonic()
         if remaining <= 0:
             return symbol, {}
-        response = requests.get('https://web.ifzq.gtimg.cn/appstock/app/minute/query',
-                                params={'code': symbol}, timeout=min(2.5, remaining))
-        response.raise_for_status()
-        return symbol, provider_path(response.json(), symbol, cutoff)
+        needs_activity = require_candidate_activity and symbol[2:] in candidates and symbol != 'sh000300'
+        needs = {'benchmark': symbol == 'sh000300', 'require_activity': needs_activity}
+        primary = {}
+        try:
+            client = SoftwareMarketClient.from_environment()
+            if client.available:
+                client.read_timeout = min(1.25, remaining / 2)
+                qualified = symbol[2:] + '.' + symbol[:2].upper()
+                primary = chart_path(client.bars(qualified, period='1', count=64), symbol, cutoff)
+        except (requests.RequestException, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
+            pass
+        remaining = deadline - monotonic()
+        if strategy_path_ready(primary, **needs) or remaining <= 0:
+            return symbol, primary
+        try:
+            response = requests.get('https://web.ifzq.gtimg.cn/appstock/app/minute/query',
+                                    params={'code': symbol}, timeout=min(2.5, remaining))
+            response.raise_for_status()
+            fallback = prefer_strategy_path({}, provider_path(response.json(), symbol, cutoff), cutoff)
+        except (requests.RequestException, ValueError, TypeError, KeyError, AttributeError):
+            return symbol, primary
+        if strategy_path_ready(fallback, **needs):
+            return symbol, fallback
+        return symbol, prefer_strategy_path(primary, fallback, cutoff, require_activity=needs_activity)
 
     results, _ = bounded_fetch_map(fetch, symbols, workers=8, timeout=max(0, deadline-monotonic()))
     series = dict(results)

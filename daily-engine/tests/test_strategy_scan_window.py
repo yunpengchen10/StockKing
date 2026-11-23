@@ -23,8 +23,10 @@ def test_window_starts_with_twelve_completed_bars_in_one_session(clock, ready, f
     assert datetime.fromisoformat(window['earliestEligibleAt']).strftime('%H:%M') == first
 
 
-@pytest.mark.parametrize(('clock', 'collect'), [('09:38', False), ('09:54', True)])
-def test_scan_collects_peers_in_parallel_and_retries_only_missing_paths(monkeypatch, tmp_path, clock, collect):
+@pytest.mark.parametrize(('clock', 'collect', 'selection', 'needs_volume'), [
+    ('09:38', False, 'all', True), ('09:54', True, 'all', True), ('09:54', True, 'theme_lead', False)])
+def test_scan_collects_peers_in_parallel_and_retries_only_missing_paths(
+        monkeypatch, tmp_path, clock, collect, selection, needs_volume):
     cutoff = datetime.fromisoformat(f'2026-11-23T{clock}:00+08:00')
     service, _, _, _ = make_service(monkeypatch, cutoff, tmp_path)
     index = {'status': 'observed', 'code': '000300', 'name': '沪深300', 'source': 'fixture',
@@ -33,7 +35,8 @@ def test_scan_collects_peers_in_parallel_and_retries_only_missing_paths(monkeypa
                         for i in range(16)]}
     calls, overlap = [], []
     started = Event()
-    def market(codes, board, at, covered, deadline, *, peers_only=False, benchmark=True):
+    def market(codes, board, at, covered, deadline, *, peers_only=False, benchmark=True, require_candidate_activity=True):
+        assert require_candidate_activity is needs_volume
         calls.append((at, peers_only, benchmark))
         if peers_only:
             started.set()
@@ -50,7 +53,7 @@ def test_scan_collects_peers_in_parallel_and_retries_only_missing_paths(monkeypa
     monkeypatch.setattr(strategy_market, 'fetch_strategy_paths', market)
     monkeypatch.setattr(minute_history, 'fetch_bar_evidence', minutes)
     service.minute_fetcher = None
-    result = service.run('live')
+    result = service.run('live', strategy_id=selection)
     assert overlap == [collect]
     assert calls == ([(cutoff, True, True), (cutoff, False, False)] if collect else [])
     packet = result['strategyMarketEvidence']

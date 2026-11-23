@@ -24,8 +24,8 @@ VERSION = 'strategy-channels-v2'
 BUILTINS = (
     {'id': 'trend_space', 'name': '趋势空间', 'version': '1',
      'description': '复用原趋势空间规则，均线多头，已记录压力空间覆盖支撑及波动风险，按风险空间排序'},
-    {'id': 'theme_lead', 'name': '题材先手', 'version': '2',
-     'description': '先于同行突破，随后同行上涨扩散，排除目标自身贡献'},
+    {'id': 'theme_lead', 'name': '题材先手', 'version': '3',
+     'description': '逐题材核验催化与同行扩散，个股先于同行突破，同行比较剔除本股'},
     {'id': 'divergence_strength', 'name': '分歧转强', 'version': '2',
      'description': '实际回落后收复前高，同行同步改善'},
     {'id': 'countertrend_leader', 'name': '逆势领涨', 'version': '2',
@@ -129,6 +129,7 @@ def catalog_rules(custom_rules=()):
         'theme_lead': {**sequence_parameters, 'reference': dict(REFERENCE_PARAMETERS),
             'maximumCatalystAgeDays': PARAMETERS['maximumCatalystAgeDays'],
             'catalyst': '具体事件关联标的及题材，真实发布时间须不晚于个股先动时点',
+            'peerSelection': '逐组核验已知个股公告或本组题材催化与本组同行走势。多组合格时采用可对齐同行最多的一组，同数按题材ID降序',
             'sequence': '个股第1段突破前段高点，剔除自身同行由第1段不涨转为末段上涨且上涨家数增加',
             'relativeStrength': '末段个股不低于先动价，窗口涨幅超过同行均值',
             'ranking': '个股窗口涨幅 + 超同行涨幅，降序；代码升序'},
@@ -259,7 +260,7 @@ def _peer_index(board, paths, now):
     return by_member
 
 
-def _peer_group(row, run, times, groups, aligned_peer_prices):
+def _peer_groups(row, times, groups, aligned_peer_prices):
     """Compare the same members at every anchor, excluding the target itself."""
     choices = []
     for theme, member_count, members in groups.get(row['code'], ()):
@@ -272,9 +273,11 @@ def _peer_group(row, run, times, groups, aligned_peer_prices):
                 peers[code] = values
         if len(peers) >= 3:
             choices.append((len(peers), theme, peers, member_count))
-    if not choices:
-        return None
-    _, theme, peers, member_count = max(choices, key=lambda item: (item[0], str(item[1].get('id'))))
+    return sorted(choices, key=lambda item: (item[0], str(item[1].get('id'))), reverse=True)
+
+
+def _peer_summary(run, times, choice):
+    _, theme, peers, member_count = choice
     returns = [sum((values[i] / values[0] - 1) * 100 for values in peers.values()) / len(peers)
                for i in range(len(times))]
     breadth = [sum(values[i] > values[0] for values in peers.values()) / len(peers) * 100
@@ -284,20 +287,28 @@ def _peer_group(row, run, times, groups, aligned_peer_prices):
             'sourceTime': theme['sourceTime'], 'source': theme.get('source') or (run.get('themeBoard') or {}).get('source')}
 
 
-def _sequence(row, run, paths, groups, aligned_peer_prices):
+def _sequences(row, run, paths, groups, aligned_peer_prices, all_groups):
     points = paths.get(row['code'], [])
     if (len(points) < PARAMETERS['minimumPoints']
             or (points[-1][0] - points[0][0]).total_seconds() < PARAMETERS['minimumWindowSeconds']):
-        return None, '缺少至少 10 分钟的连续价格序列'
+        return [], '缺少至少 10 分钟的连续价格序列'
     if any((later[0] - earlier[0]).total_seconds() > PARAMETERS['maximumGapSeconds']
            for earlier, later in zip(points, points[1:])):
-        return None, '分钟序列存在超过 2 分钟的缺口'
+        return [], '分钟序列存在超过 2 分钟的缺口'
     # Five anchors let the decision express before/retracement/recovery order.
     indices = [round((len(points) - 1) * fraction / 4) for fraction in range(5)]
     anchors = [points[index] for index in indices]
-    peers = _peer_group(row, run, tuple(at for at, _ in anchors), groups, aligned_peer_prices)
-    if peers is None:
-        return None, '缺少同窗至少 3 名剔除自身后的题材同行对照'
+    times = tuple(at for at, _ in anchors)
+    choices = _peer_groups(row, times, groups, aligned_peer_prices)
+    if not choices:
+        return [], '缺少同窗至少 3 名剔除自身后的题材同行对照'
+    if not all_groups:
+        choices = choices[:1]
+    return [_sequence_evidence(row, run, points, anchors, _peer_summary(run, times, choice))
+            for choice in choices], None
+
+
+def _sequence_evidence(row, run, points, anchors, peers):
     prices = [price for _, price in anchors]
     change = (prices[-1] / prices[0] - 1) * 100
     features = {'stockReturnPct': change, 'peerReturnPct': peers['returns'][-1],
@@ -315,7 +326,7 @@ def _sequence(row, run, paths, groups, aligned_peer_prices):
                 _evidence('个股时序锚点', [{'sourceTime': at.isoformat(), 'price': price} for at, price in anchors],
                           source, anchors[-1][0].isoformat())]
     return {'points': points, 'anchors': anchors, 'prices': prices, 'peers': peers,
-            'features': features, 'evidence': evidence}, None
+            'features': features, 'evidence': evidence}
 
 
 def _activity(row, run, sequence):
@@ -348,8 +359,13 @@ def _catalyst(row, run, sequence):
             return _evidence('已关联标的催化', event['title'], event['source'], stamp.isoformat())
     for theme in (run.get('marketBrief') or {}).get('mainlines') or []:
         stamp = timestamp(theme.get('eventSourceTime'))
-        theme_names = [name.strip() for name in str(theme.get('name') or '').split('/')]
-        linked = sequence['peers']['name'] in theme_names or sequence['peers']['id'] == theme.get('id')
+        # A mainline ID identifies an event, whereas a peer ID identifies a
+        # sector. Older snapshots preserved only the slash-separated display names.
+        theme_names = theme.get('themeNames')
+        if 'themeNames' not in theme:
+            theme_names = [name.strip() for name in str(theme.get('name') or '').split('/')]
+        peer_name = str(sequence['peers']['name'] or '').strip()
+        linked = isinstance(theme_names, list) and peer_name and peer_name in theme_names
         if (row['code'] in (theme.get('leaders') or []) and linked and theme.get('source')
                 and theme.get('catalyst') and stamp and stamp <= before
                 and (before-stamp).total_seconds() <= 3*86400):
@@ -372,6 +388,8 @@ def _evaluate(strategy, row, base, sequence, benchmark, now, run):
         if catalyst is None:
             return None, '缺少先动前已发布且可关联标的的具体题材催化'
         evidence.append(catalyst)
+        evidence.append(_evidence('核验题材', {'id': peers['id'], 'name': peers['name']},
+                                  peers['source'], peers['sourceTime']))
         first_move = seq[1] > seq[0] and seq[1] > max(price for _, price in sequence['points'][:len(sequence['points']) // 4])
         spreading = peers['returns'][1] <= 0 and peers['returns'][-1] > 0 and peers['breadth'][-1] > peers['breadth'][1]
         matched = first_move and spreading and seq[-1] >= seq[1] and features['relativeReturnPct'] > 0
@@ -429,6 +447,22 @@ def _condition_matches(value, condition):
             'lt': observed < threshold, 'lte': observed <= threshold, 'eq': observed == threshold}[condition['op']]
 
 
+def _rule_sort_value(rule, result):
+    features = result['features']
+    conditions, exclusions = rule.get('conditions', []), rule.get('exclusions', [])
+    if any(number(features.get(test['field'])) is None for test in conditions + exclusions):
+        return None, ('missingEvidence', '自定义条件或排除条件所需字段缺失')
+    if not all(_condition_matches(features.get(test['field']), test) for test in conditions):
+        return None, ('pattern', '自定义条件未满足')
+    if any(_condition_matches(features.get(test['field']), test) for test in exclusions):
+        return None, ('pattern', '命中自定义排除条件')
+    field = (rule.get('rankBy') or {}).get('field', 'score')
+    value = number(features.get(field))
+    if value is None:
+        return None, ('missingEvidence', '自定义排序字段缺失')
+    return value, None
+
+
 def build_strategy_publication(run, strategy_id='all', custom_rules=(), top_n=5):
     """Return a point-in-time selection; this function never writes history."""
     rules = [rule for rule in catalog_rules(custom_rules) if rule.get('enabled')]
@@ -453,6 +487,7 @@ def build_strategy_publication(run, strategy_id='all', custom_rules=(), top_n=5)
                   *((run.get('marketBrief') or {}).get('focusStocks') or [])]
     blocked = _blocked_codes(run, exclusions, now)
     needs_sequence = any(rule.get('baseStrategy', rule['id']) != 'trend_space' for rule in rules)
+    all_groups = any(rule.get('baseStrategy', rule['id']) == 'theme_lead' for rule in rules)
     window = strategy_window(cutoff)
     decision_window = strategy_window(now)
     window_ready = (packet.get('windowReady') is not False and window['windowReady'] and cutoff <= now
@@ -470,8 +505,8 @@ def build_strategy_publication(run, strategy_id='all', custom_rules=(), top_n=5)
             base, rejection = None, ('eligibility', '触板、信号撤回或已知风险排除')
         else:
             base, rejection = _base(row, now)
-        sequence, sequence_error = (_sequence(row, run, paths, groups, aligned_peer_prices)
-                                    if base and needs_sequence and window_ready else (None, None))
+        sequences, sequence_error = (_sequences(row, run, paths, groups, aligned_peer_prices, all_groups)
+                                     if base and needs_sequence and window_ready else ([], None))
         cached = {}
         for rule in rules:
             base_id = rule.get('baseStrategy', rule['id'])
@@ -481,10 +516,10 @@ def build_strategy_publication(run, strategy_id='all', custom_rules=(), top_n=5)
                 if original is None:
                     rejected['unclassified', '原趋势空间规则未入选'] += 1
                     continue
-                cached[base_id] = ({'features': {**(base or {}), 'score': 6-original['rank'],
+                cached[base_id] = [({'features': {**(base or {}), 'score': 6-original['rank'],
                                                'rewardRisk': original.get('rewardRisk')},
                     'reasons': original['reasons'], 'evidence': [_evidence('趋势风险收益比', original.get('rewardRisk'),
-                    original['source'], original['sourceTime'])]}, None)
+                    original['source'], original['sourceTime'])]}, None)]
             elif base_id != 'eligible' and not window_ready:
                 rejected['missingEvidence', waiting_reason] += 1
                 continue
@@ -492,28 +527,23 @@ def build_strategy_publication(run, strategy_id='all', custom_rules=(), top_n=5)
                 rejected[rejection] += 1
                 continue
             if base_id not in cached:
-                cached[base_id] = _evaluate(base_id, row, base, sequence, benchmark, now, run)
-            result, reason = cached[base_id]
-            if result is None:
-                reason = sequence_error or reason
-                rejected['pattern' if reason == '当时序列未满足策略形态' else 'missingEvidence', reason] += 1
-                continue
-            conditions, exclusions = rule.get('conditions', []), rule.get('exclusions', [])
-            if any(number(result['features'].get(test['field'])) is None for test in conditions + exclusions):
-                rejected['missingEvidence', '自定义条件或排除条件所需字段缺失'] += 1
-                continue
-            if not all(_condition_matches(result['features'].get(test['field']), test) for test in conditions):
-                rejected['pattern', '自定义条件未满足'] += 1
-                continue
-            if any(_condition_matches(result['features'].get(test['field']), test) for test in exclusions):
-                rejected['pattern', '命中自定义排除条件'] += 1
-                continue
-            sort_field = (rule.get('rankBy') or {}).get('field', 'score')
-            value = number(result['features'].get(sort_field))
-            if value is None:
-                rejected['missingEvidence', '自定义排序字段缺失'] += 1
-                continue
-            evaluated[rule['id']].append((row, result, value))
+                group_sequences = sequences if base_id == 'theme_lead' else sequences[:1]
+                cached[base_id] = [_evaluate(base_id, row, base, sequence, benchmark, now, run)
+                                   for sequence in group_sequences or [None]]
+            # A stock contributes one admission or rejection per rule. An eligible group
+            # with a catalyst and a failed pattern progressed further than a missing link.
+            shape_error = custom_error = None
+            for result, reason in cached[base_id]:
+                if result is None:
+                    if reason == '当时序列未满足策略形态':
+                        shape_error = ('pattern', reason)
+                    continue
+                value, custom_error = _rule_sort_value(rule, result)
+                if custom_error is None:
+                    evaluated[rule['id']].append((row, result, value))
+                    break
+            else:
+                rejected[custom_error or shape_error or ('missingEvidence', sequence_error or reason)] += 1
     matches, channels, ranked = {}, [], []
     for rule in rules:
         values = evaluated[rule['id']]

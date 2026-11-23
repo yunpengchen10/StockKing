@@ -17,6 +17,21 @@ import (
 )
 
 var mainMarketCode = regexp.MustCompile(`^[036][0-9]{5}$`)
+
+// The CSI 300 Shanghai index shares digits with a different Shenzhen instrument.
+const csi300GatewayCode = "000300.SH"
+
+func validGatewayBarCode(code string) bool {
+	if code == csi300GatewayCode {
+		return true
+	}
+	digits, exchange, qualified := strings.Cut(code, ".")
+	if !mainMarketCode.MatchString(digits) {
+		return false
+	}
+	return !qualified || (exchange == "SH" && digits[0] == '6') || (exchange == "SZ" && digits[0] != '6')
+}
+
 var shanghaiMarketTZ = time.FixedZone("Asia/Shanghai", 8*3600)
 
 func startMarketGateway(ctx context.Context) (string, string, error) {
@@ -64,7 +79,7 @@ func marketGatewayHandler(token string) http.Handler {
 			return
 		}
 		for _, code := range request.Codes {
-			if !mainMarketCode.MatchString(code) {
+			if !mainMarketCode.MatchString(code) && !(r.URL.Path == "/v1/bars" && validGatewayBarCode(code)) {
 				http.Error(w, "invalid symbol", 400)
 				return
 			}
@@ -118,8 +133,16 @@ func marketGatewayHandler(token string) http.Handler {
 			}
 			results := map[string]any{}
 			for _, code := range request.Codes {
+				if r.Context().Err() != nil {
+					return
+				}
 				raw := data.FetchKLineWithFallback(code, "", request.Period, request.Count, request.End, "none")
-				results[code] = normalizedGatewayBars(raw, request.Period, time.Now(), code)
+				now := time.Now()
+				packet := normalizedGatewayBars(raw, request.Period, now, code)
+				if code == csi300GatewayCode && request.Period == "1" && request.End == "" && raw != nil && raw.Data != nil && len(*raw.Data) > 0 {
+					addCSI300PreviousClose(r.Context(), packet, now, data.FetchSharedQuotePayloadContext)
+				}
+				results[code] = packet
 			}
 			payload = map[string]any{"results": results}
 		case "/v1/snapshot":
@@ -217,6 +240,9 @@ func normalizedGatewayBars(raw *data.KLineSourceResult, period string, now time.
 			identity["status"] = "provider_reply_checked"
 			identity["response_code"], identity["response_market"] = code, market
 			identity["page_cursor_checked"] = true
+		} else if raw.Source == "eastmoney" && raw.ReplySecID == fmt.Sprintf("%d.%s", market, code) {
+			identity["status"] = "provider_reply_checked"
+			identity["response_code"], identity["response_market"] = code, market
 		}
 	}
 	// A cached unfinished bar does not become final merely because time passed.
@@ -252,4 +278,52 @@ func normalizedGatewayBars(raw *data.KLineSourceResult, period string, now time.
 		}
 	}
 	return map[string]any{"bars": rows, "source": raw.Source, "fetched_at": raw.FetchedAt, "volume_unit": raw.VolumeUnit, "amount_unit": raw.AmountUnit, "adjustment": raw.Adjustment, "time_semantics": "bar_end", "count": len(rows), "identity_evidence": identity, "contract_version": "stock-king-market-v2"}
+}
+
+// The quote timestamp identifies the session the provider's previous close is
+// for. Date checks prevent a cached quote from supplying yesterday's reference.
+func addCSI300PreviousClose(ctx context.Context, packet map[string]any, now time.Time, fetch func(context.Context, string, []string) (string, string, error)) {
+	const symbol = "sh000300"
+	date := now.In(shanghaiMarketTZ).Format("2006-01-02")
+	for _, source := range []string{"tencent", "sina"} {
+		if ctx.Err() != nil {
+			return
+		}
+		quoteCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		body, _, err := fetch(quoteCtx, source, []string{symbol})
+		cancel()
+		if err != nil {
+			continue
+		}
+		key, value, ok := strings.Cut(strings.TrimSpace(body), "=")
+		if !ok {
+			continue
+		}
+		value = strings.Trim(value, "\"; \r\n")
+		var stamp, price string
+		var quoteTime time.Time
+		if source == "tencent" {
+			fields := strings.Split(value, "~")
+			if key != "v_"+symbol || len(fields) <= 30 || fields[2] != "000300" {
+				continue
+			}
+			price, stamp = fields[4], fields[30]
+			quoteTime, err = time.ParseInLocation("20060102150405", stamp, shanghaiMarketTZ)
+		} else {
+			fields := strings.Split(value, ",")
+			if key != "var hq_str_"+symbol || len(fields) <= 31 {
+				continue
+			}
+			price, stamp = fields[2], fields[30]+" "+fields[31]
+			quoteTime, err = time.ParseInLocation("2006-01-02 15:04:05", stamp, shanghaiMarketTZ)
+		}
+		closePrice, valid := finiteMarketNumber(price).(float64)
+		if err == nil && quoteTime.Format("2006-01-02") == date && !quoteTime.After(now) && valid && closePrice > 0 {
+			packet["previous_close"] = closePrice
+			packet["previous_close_date"] = date
+			packet["previous_close_source"] = source
+			packet["previous_close_quote_time"] = quoteTime.Format(time.RFC3339)
+			return
+		}
+	}
 }

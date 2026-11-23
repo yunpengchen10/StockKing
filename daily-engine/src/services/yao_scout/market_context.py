@@ -215,6 +215,8 @@ def build_market_brief(packet, quotes, now, *, opportunities=None, previous_day=
         themes = [row for row in event.get('themes') or [] if isinstance(row, dict)]
         names = list(dict.fromkeys(str(row.get('showName') or row.get('indexName') or '') for row in themes))
         names = [name for name in names if name]
+        theme_names = list(dict.fromkeys(name.strip() for row in themes
+            for name in (row.get('showName'), row.get('indexName')) if isinstance(name, str) and name.strip()))
         title = ' / '.join(names[:2]) or str(event['title'])[:36]
         linked, seen = [], set()
         for stock in event.get('topStocks') or []:
@@ -236,7 +238,7 @@ def build_market_brief(packet, quotes, now, *, opportunities=None, previous_day=
         if not positive:
             continue
         tid = 'ths-event:' + str(event['eventId'])
-        mainline = {'id': tid, 'name': title, 'rank': None, 'catalyst': event['title'],
+        mainline = {'id': tid, 'name': title, 'themeNames': theme_names, 'rank': None, 'catalyst': event['title'],
             'eventSourceTime': event['sourceTime'], 'eventDate': event['eventDate'],
             'source': event['source'], 'heat': _number(event.get('heat')), 'leaders': [row['code'] for row in positive],
             'status': 'current_event' if event['currentDay'] else 'continuation',

@@ -41,6 +41,20 @@ def test_event_ideas_survive_missing_full_concept_board_and_funds():
     assert result['mainlines'][0]['rankScope'] == '事件关联股票，非全概念成分排名'
 
 
+def test_mainlines_freeze_all_explicit_theme_names_separately_for_each_event():
+    packet = context()
+    first, = packet['events']['items']
+    second = deepcopy(first)
+    first['topStocks'] = first['topStocks'][:1]
+    first['themes'] = [{'showName': '甲'}, {'indexName': '乙'}, {'showName': '丙', 'indexName': '丙指数'}]
+    second.update(eventId='second', themes=[{'showName': '丁'}], topStocks=second['topStocks'][1:])
+    packet['events']['items'].append(second)
+    lines = {line['id']: line for line in brief(packet)['mainlines']}
+    assert lines['ths-event:event1']['name'] == '甲 / 乙'
+    assert lines['ths-event:event1']['themeNames'] == ['甲', '乙', '丙', '丙指数']
+    assert lines['ths-event:second']['themeNames'] == ['丁']
+
+
 def test_yesterday_event_is_dated_continuation_with_today_quotes():
     packet = context(day='2026-11-12')
     packet['events']['status'] = 'reference_only'

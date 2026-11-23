@@ -1,6 +1,11 @@
 from datetime import date, datetime, timedelta
+from time import monotonic
+from unittest.mock import Mock
 
-from src.services.yao_scout.strategy_market import prefer_strategy_path, provider_path
+import pytest
+
+from src.services.yao_scout import strategy_market
+from src.services.yao_scout.strategy_market import chart_path, prefer_strategy_path, provider_path
 from src.services.yao_scout.strategy_outcomes import summarize_strategy_outcomes
 
 
@@ -24,6 +29,123 @@ def test_minute_path_blocks_partial_future_and_other_symbol_and_uses_interval_un
     assert not provider_path(payload, symbol, cutoff)
 
 
+def _chart_packet(symbol, cutoff):
+    code, exchange = symbol.split('.')
+    market = int(exchange == 'SH')
+    identity = {'status': 'provider_reply_checked', 'response_code': code, 'requested_code': code,
+                'requested_market': market, 'response_market': market, 'period': '1', 'page_cursor_checked': True}
+    rows = [{'end': (cutoff + timedelta(minutes=i)).isoformat(), 'open': 100, 'close': 101,
+             'high': 102, 'low': 99, 'volume_shares': 120, 'amount_cny': 12000}
+            for i in range(-15, 3)]
+    return {'bars': rows, 'identity_evidence': identity, 'source': 'tdx-mac', 'amount_unit': 'CNY',
+            'volume_unit': 'shares', 'adjustment': 'none', 'time_semantics': 'bar_end',
+            'fetched_at': (cutoff + timedelta(minutes=2)).isoformat(), 'previous_close': 102.5,
+            'previous_close_date': cutoff.date().isoformat(), 'previous_close_source': 'sina'}
+
+
+def test_chart_minute_identity_units_and_frozen_cutoff():
+    cutoff = datetime.fromisoformat('2026-11-23T13:33:00+08:00')
+    index = _chart_packet('000300.SH', cutoff)
+    assert not chart_path(index, 'sz000300', cutoff)
+    assert not chart_path(index, 'sh600000', cutoff)
+    path = chart_path(index, 'sh000300', cutoff)
+    assert path['sourceTime'] == cutoff.isoformat()
+    assert path['previousClose'] == 102.5 and path['previousCloseSource'] == 'sina'
+    assert path['points'][-1] == {'sourceTime': cutoff.isoformat(), 'price': 101, 'amount': None, 'volume': None}
+    assert 'previousClose' not in chart_path({**index, 'previous_close_date': '2026-11-20'}, 'sh000300', cutoff)
+    stock = _chart_packet('000766.SZ', cutoff)
+    assert chart_path(stock, 'sz000766', cutoff)['points'][-1]['volume'] == 120
+    wrong_units = chart_path({**stock, 'volume_unit': 'lots', 'amount_unit': 'unknown'}, 'sz000766', cutoff)
+    assert wrong_units['points'][-1]['amount'] is None and wrong_units['points'][-1]['volume'] is None
+    early = cutoff - timedelta(minutes=1)
+    assert chart_path({**stock, 'fetched_at': early.isoformat()}, 'sz000766', cutoff)['sourceTime'] == early.isoformat()
+    wrong_reply = {**stock['identity_evidence'], 'response_market': 1}
+    assert not chart_path({**stock, 'identity_evidence': wrong_reply}, 'sz000766', cutoff)
+    assert not chart_path({**stock, 'time_semantics': 'bar_start'}, 'sz000766', cutoff)
+
+
+@pytest.mark.parametrize('failure', ['timeout', 'partial', 'wrong_market', 'missing_activity'])
+def test_scan_prefers_chart_and_falls_back_only_for_incomplete_instrument(monkeypatch, failure):
+    cutoff = datetime.fromisoformat('2026-11-23T13:33:00+08:00')
+    chart_calls, fallback_calls = [], []
+
+    class Chart:
+        available = True
+
+        def bars(self, code, *, period, count):
+            assert period == '1' and count >= 35 and 0 < self.read_timeout < 2
+            chart_calls.append(code)
+            data = _chart_packet(code, cutoff)
+            if code == '000766.SZ':
+                if failure == 'timeout':
+                    raise strategy_market.requests.Timeout()
+                if failure == 'partial':
+                    data['bars'] = data['bars'][-4:]
+                if failure == 'wrong_market':
+                    data['identity_evidence']['response_market'] = 1
+                if failure == 'missing_activity':
+                    data.update(amount_unit='unknown', volume_unit='unknown')
+            return data
+
+    def tencent(url, params, timeout):
+        symbol = params['code']
+        assert url.startswith('https://web.ifzq.gtimg.cn/') and timeout > 0
+        fallback_calls.append(symbol)
+        quote = [''] * 31
+        quote[1:5] = ['股票', symbol[2:], '10', '9.8']
+        quote[30] = '20261123133352'
+        data = [f'13{i:02d} 10 {100+i} {100000+1000*i}' for i in range(10, 35)]
+        payload = {'code': 0, 'data': {symbol: {'qt': {symbol: quote}, 'data': {'date': '20261123', 'data': data}}}}
+        response = Mock()
+        response.json.return_value = payload
+        return response
+
+    monkeypatch.setattr(strategy_market.SoftwareMarketClient, 'from_environment', Chart)
+    monkeypatch.setattr(strategy_market.requests, 'get', tencent)
+    result = strategy_market.fetch_strategy_paths(['600001', '000766'], {}, cutoff, {}, monotonic() + 5)
+    assert sorted(chart_calls) == ['000300.SH', '000766.SZ', '600001.SH']
+    assert fallback_calls == ['sz000766']
+    assert result['stocks']['600001']['source'] == '软件行情/tdx-mac'
+    assert result['benchmark']['previousClose'] == 102.5
+    assert result['stocks']['000766']['source'] == '腾讯分时'
+    assert result['stocks']['000766']['points'][-1]['volume'] == 100
+
+
+def test_unavailable_index_fallback_preserves_chart_prices_without_stale_previous_close(monkeypatch):
+    cutoff = datetime.fromisoformat('2026-11-23T13:33:00+08:00')
+    chart = Mock(available=True)
+    chart.bars.return_value = {**_chart_packet('000300.SH', cutoff), 'previous_close_date': '2026-11-20'}
+    monkeypatch.setattr(strategy_market.SoftwareMarketClient, 'from_environment', lambda: chart)
+    fallback = Mock(side_effect=strategy_market.requests.Timeout())
+    monkeypatch.setattr(strategy_market.requests, 'get', fallback)
+    path = strategy_market.fetch_strategy_paths([], {}, cutoff, {}, monotonic() + 5)['benchmark']
+    assert fallback.call_args.kwargs['params'] == {'code': 'sh000300'}
+    assert path['sourceTime'] == cutoff.isoformat() and path['source'] == '软件行情/tdx-mac'
+    assert 'previousClose' not in path
+
+
+def test_scan_merge_keeps_fresh_repaired_activity_only_when_needed():
+    from src.services.yao_scout.local_opportunities import _merge_strategy_evidence
+    cutoff = datetime.fromisoformat('2026-11-23T13:33:00+08:00')
+    def packet(code, age, with_activity):
+        points = [{'price': 100, 'volume': 50 if with_activity else None,
+                   'sourceTime': (cutoff - timedelta(minutes=age + offset)).isoformat()}
+                  for offset in range(15, -1, -1)]
+        return {'code': code, 'points': points, 'source': 'repair' if with_activity else 'chart',
+                'volumeKind': 'interval', 'volumeUnit': 'shares'}
+
+    candidates = {'600001', '600002'}
+    codes = [*sorted(candidates), '000766']
+    current = {'stocks': {code: packet(code, 0, False) for code in codes}, 'benchmark': {}}
+    repaired = {'stocks': {code: packet(code, 3 if code == '600002' else 1, True) for code in codes}}
+    for activity_codes, expected in [(candidates, ['repair', 'chart', 'chart']), ((), ['chart'] * 3)]:
+        result = {'stocks': {}, 'benchmark': {}}
+        _merge_strategy_evidence(result, current, cutoff, activity_codes)
+        _merge_strategy_evidence(result, repaired, cutoff, activity_codes)
+        _merge_strategy_evidence(result, current, cutoff, activity_codes)
+        assert [result['stocks'][code]['source'] for code in codes] == expected
+
+
 def test_choose_single_complete_current_session_path_and_preserve_source():
     end = datetime.fromisoformat('2026-11-19T13:20:00+08:00')
     def packet(source, points):
@@ -44,8 +166,6 @@ def test_choose_single_complete_current_session_path_and_preserve_source():
 
 
 def test_representative_peer_request_and_benchmark_retry_use_distinct_symbol_sets(monkeypatch):
-    from time import monotonic
-    from src.services.yao_scout import strategy_market
     planned = []
     def record(fetch, symbols, **kwargs):
         planned.append(list(symbols))

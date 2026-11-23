@@ -266,17 +266,23 @@ func (receiver *EastMoneyKLineApi) GetKLineData2(stockCode, kLineType, adjustFla
 // GetKLineDataBefore 获取 end 时间点之前的 limit 根 K 线。
 // end 为空或 "20500101" 表示取到最新；否则为东方财富格式：日/周等为 YYYYMMDD，分钟线多为 YYYYMMDDHHmmss（与 f51 字段一致即可）。
 func (receiver *EastMoneyKLineApi) GetKLineDataBefore(stockCode, kLineType, adjustFlag string, limit int, end string) *[]KLineData {
+	rows, _ := receiver.getKLineDataBefore(stockCode, kLineType, adjustFlag, limit, end)
+	return rows
+}
+
+// Returns the security ID echoed by the provider alongside its bars.
+func (receiver *EastMoneyKLineApi) getKLineDataBefore(stockCode, kLineType, adjustFlag string, limit int, end string) (*[]KLineData, string) {
 	kLines := &[]KLineData{}
 
 	// 转换股票代码格式
 	secid := receiver.convertStockCode(stockCode)
 	if secid == "" {
 		logger.SugaredLogger.Errorf("invalid stock code: %s", stockCode)
-		return kLines
+		return kLines, ""
 	}
 
 	if limit <= 0 {
-		return kLines
+		return kLines, ""
 	}
 	if strings.TrimSpace(end) == "" {
 		end = "20500101"
@@ -315,7 +321,7 @@ func (receiver *EastMoneyKLineApi) GetKLineDataBefore(stockCode, kLineType, adju
 
 	if fetchErr != nil {
 		logger.SugaredLogger.Errorf("GetKLineData error: %v", fetchErr)
-		return kLines
+		return kLines, ""
 	}
 	var response EastMoneyKLineResponse
 	err := json.Unmarshal(body, &response)
@@ -325,16 +331,16 @@ func (receiver *EastMoneyKLineApi) GetKLineDataBefore(stockCode, kLineType, adju
 			preview = preview[:400]
 		}
 		logger.SugaredLogger.Errorf("json.Unmarshal error: %v body_prefix=%q", err, string(preview))
-		return kLines
+		return kLines, ""
 	}
 
 	if response.Rc != 0 {
 		logger.SugaredLogger.Errorf("API error: rc=%d code=%d message=%s", response.Rc, response.Code, response.Message)
-		return kLines
+		return kLines, ""
 	}
 	if response.Code != 0 {
 		logger.SugaredLogger.Errorf("API error: code=%d, message=%s", response.Code, response.Message)
-		return kLines
+		return kLines, ""
 	}
 
 	// 解析 K 线数据
@@ -346,7 +352,7 @@ func (receiver *EastMoneyKLineApi) GetKLineDataBefore(stockCode, kLineType, adju
 	}
 
 	//logger.SugaredLogger.Infof("GetKLineData success, count: %d", len(*kLines))
-	return kLines
+	return kLines, fmt.Sprintf("%v.%s", response.Data.Market, response.Data.Code)
 }
 
 // GetMinuteKLine 获取分时 K 线数据 (1 分钟、5 分钟等)

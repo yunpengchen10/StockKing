@@ -584,6 +584,7 @@ func (t *TencentKLineApi) convertRowsToKLineData(rows [][]string) []KLineData {
 }
 
 type KLineSourceResult struct {
+	ReplySecID string       `json:"-"` // exchange and code echoed by EastMoney
 	Data       *[]KLineData `json:"data"`
 	Source     string       `json:"source"`
 	FetchedAt  string       `json:"fetched_at,omitempty"`
@@ -753,13 +754,11 @@ func fetchFromEastMoneyContext(ctx context.Context, stockCode, stockName, klt st
 	defer cancel()
 	api := &EastMoneyKLineApi{client: chartKLineHTTPClient(ctx), config: chartKLineConfig()}
 	emAdjust := eastMoneyAdjustFromFlag(adjustFlag)
-	var data *[]KLineData
 	if strings.TrimSpace(end) == "" {
-		data = api.GetKLineDataBefore(stockCode, klt, emAdjust, limit, "20500101")
-	} else {
-		data = api.GetKLineDataBefore(stockCode, klt, emAdjust, limit, end)
+		end = "20500101"
 	}
-	return &KLineSourceResult{Data: data}
+	rows, replySecID := api.getKLineDataBefore(stockCode, klt, emAdjust, limit, end)
+	return &KLineSourceResult{Data: rows, ReplySecID: replySecID}
 }
 
 func fetchFromSina(stockCode, klt string, limit int) *KLineSourceResult {
