@@ -17,6 +17,7 @@ import { opportunityDisplay, opportunityRecommendations } from '../utils/opportu
 import { themeBoardDisplay, themeFeedbackDisplay, marketBriefDisplay, themePercent } from '../utils/themeDisplay.mjs'
 import { runCustomStockScreen } from '../utils/customStockScreen.mjs'
 import { StartKingPicksStrategyRefresh, GetKingPicksStrategies, ImportKingPicksStrategy, PreviewKingPicksStrategy, SetKingPicksStrategyEnabled } from '../../wailsjs/go/main/App'
+import { readStrategyChoices, readPinnedStrategy, savePinnedStrategy, cacheStrategyChoices, validateStrategyCatalog } from '../utils/picksStrategyCatalog.mjs'
 
 const router = useRouter()
 const message = useMessage()
@@ -33,27 +34,64 @@ const selectedEvidenceSummary = computed(() => selectedPick.value?.displayEviden
 function showWhy(pick, insufficient = false) { selectedPick.value = pick; selectedIsInsufficient.value = insufficient; explanationVisible.value = true }
 const engine = ref({ state: 'starting', ready: false })
 const maxPerBoard = ref(5)
-const selectedStrategy = ref('all'), strategies = ref([]), strategyCatalogError = ref(''), availableRuleFields = ref([])
+let snapshotStorage = null
+try { snapshotStorage = window.localStorage } catch (_) { /* Local preferences may be unavailable. */ }
+const pinnedStrategy = ref(readPinnedStrategy(snapshotStorage))
+const selectedStrategy = ref(pinnedStrategy.value || 'all')
+const strategies = ref(readStrategyChoices(snapshotStorage)), strategyCatalogError = ref(''), availableRuleFields = ref([])
+const catalogVerified = ref(false), checkingStrategy = ref(false), pinError = ref('')
+let catalogRequest = null, catalogGeneration = 0
 const strategyFingerprints = ref({})
 const ruleDraft = ref(''), ruleBusy = ref(''), ruleError = ref(''), importedRule = ref(null), rulePreview = ref(null)
 const enabledStrategies = computed(() => strategies.value.filter(item => item.enabled && item.id !== 'all'))
+const pinChoice = computed(() => strategies.value.find(item => item.id === pinnedStrategy.value))
+const pinUnavailable = computed(() => !!pinnedStrategy.value && catalogVerified.value && !pinChoice.value?.enabled)
+const otherChoices = computed(() => enabledStrategies.value.filter(item => item.id !== pinnedStrategy.value))
 const customStrategies = computed(() => strategies.value.filter(item => !item.builtin && item.id !== 'all'))
-const selectedStrategyVersion = computed(() => strategies.value.find(item => item.id === selectedStrategy.value)?.version || '')
-const selectedStrategyFingerprint = computed(() => strategyFingerprints.value[selectedStrategy.value] || strategies.value.find(item => item.id === selectedStrategy.value)?.strategyFingerprint || '')
 const ruleExample = JSON.stringify({id:'custom.trend_example',name:'我的趋势策略',version:'1',baseStrategy:'trend_space',conditions:[{field:'rewardRisk',op:'gte',value:1.5}],exclusions:[],rankBy:{field:'rewardRisk',direction:'desc'}}, null, 2)
 watch(ruleDraft, () => { importedRule.value = null; rulePreview.value = null; ruleError.value = '' })
-async function loadStrategies() {
-  if (typeof GetKingPicksStrategies !== 'function') return true
+function loadStrategies({ invalidate = false } = {}) {
+  if (typeof GetKingPicksStrategies !== 'function') return Promise.resolve(false)
+  if (catalogRequest && !invalidate) return catalogRequest
+  const generation = ++catalogGeneration
+  catalogRequest = (async () => {
+    try {
+      const response = await withRecordReadTimeout(Promise.resolve().then(() => GetKingPicksStrategies()), 20000)
+      if (disposed || generation !== catalogGeneration) return false
+      const catalog = validateStrategyCatalog(response)
+      strategies.value = catalog.items
+      strategyFingerprints.value = {...(catalog.strategyFingerprints || {}), ...(catalog.defaultStrategyFingerprint ? {all:catalog.defaultStrategyFingerprint} : {})}
+      availableRuleFields.value = Array.isArray(catalog.availableFields) ? catalog.availableFields : Object.entries(catalog.availableFields || {}).map(([field,name]) => ({field,name}))
+      cacheStrategyChoices(snapshotStorage, catalog.items)
+      catalogVerified.value = true
+      if (selectedStrategy.value !== 'all' && selectedStrategy.value !== pinnedStrategy.value &&
+          !enabledStrategies.value.some(item => item.id === selectedStrategy.value)) {
+        selectedStrategy.value = pinnedStrategy.value || 'all'
+      }
+      strategyCatalogError.value = ''
+      return true
+    } catch (error) {
+      if (!disposed && generation === catalogGeneration) strategyCatalogError.value = error?.message || String(error)
+      return false
+    } finally {
+      if (generation === catalogGeneration) catalogRequest = null
+    }
+  })()
+  return catalogRequest
+}
+function toggleStrategyPin() {
+  const choice = selectedStrategy.value
+  if (!choice || choice === 'all') return
+  const next = choice === pinnedStrategy.value ? '' : choice
   try {
-    const catalog = await withRecordReadTimeout(GetKingPicksStrategies(), 20000)
-    if (disposed) return false
-    strategies.value = Array.isArray(catalog.items) ? catalog.items : []
-    strategyFingerprints.value = {...(catalog.strategyFingerprints || {}), ...(catalog.defaultStrategyFingerprint ? {all:catalog.defaultStrategyFingerprint} : {})}
-    if (!loading.value && selectedStrategy.value !== 'all' && !strategies.value.some(item => item.id === selectedStrategy.value && item.enabled)) selectedStrategy.value = 'all'
-    availableRuleFields.value = Array.isArray(catalog.availableFields) ? catalog.availableFields : Object.entries(catalog.availableFields || {}).map(([field,name]) => ({field,name}))
-    strategyCatalogError.value = ''
-    return true
-  } catch (error) { if (!disposed) strategyCatalogError.value = error?.message || String(error); return false }
+    savePinnedStrategy(snapshotStorage, next)
+    const wasUnavailable = pinUnavailable.value
+    pinnedStrategy.value = next
+    if (!next && wasUnavailable) selectedStrategy.value = 'all'
+    pinError.value = ''
+  } catch (_) {
+    pinError.value = '无法保存置顶设置，请检查本机存储后重试。'
+  }
 }
 async function readRuleFile(event) {
   const file = event.target?.files?.[0]
@@ -73,7 +111,7 @@ async function importRule() {
     const response = await ImportKingPicksStrategy(definition)
     if (disposed) return
     importedRule.value = response.strategy
-    await loadStrategies()
+    await loadStrategies({ invalidate: true })
   } catch (error) { if (!disposed) ruleError.value = error?.message || String(error) }
   finally { ruleBusy.value = '' }
 }
@@ -98,7 +136,7 @@ async function enableRule() {
     if (disposed) return
     importedRule.value = response.strategy
     rulePreview.value = null
-    await loadStrategies()
+    await loadStrategies({ invalidate: true })
     message.success('算法已启用，可在下次刷新时选择；定时扫描将纳入该算法。')
   } catch (error) { if (!disposed) ruleError.value = error?.message || String(error) }
   finally { ruleBusy.value = '' }
@@ -110,7 +148,7 @@ async function disableRule(rule) {
     const response = await SetKingPicksStrategyEnabled(rule.id, false, rule.version, rule.ruleFingerprint || '')
     if (disposed) return
     if (importedRule.value?.id === rule.id) { importedRule.value = response.strategy; rulePreview.value = null }
-    await loadStrategies()
+    await loadStrategies({ invalidate: true })
     message.success('算法已停用，后续扫描不再使用；历史推荐保持原样。')
   } catch (error) { if (!disposed) ruleError.value = error?.message || String(error) }
   finally { ruleBusy.value = '' }
@@ -144,10 +182,12 @@ const historyLoading = ref(false)
 const historyItems = ref([])
 let disposed = false, savedSyncTimer = null, savedSyncInFlight = false, displayReadPromise = null, displayRevision = 0, startupPolls = 0
 const pageResult = computed(() => viewMode.value === 'classic' ? classicResult.value : result.value)
-let snapshotStorage = null
-try { snapshotStorage = window.localStorage } catch (_) { /* Server persistence remains available. */ }
 const refreshController = createPicksRefreshController({
-  startTask: (max, strategyId) => typeof StartKingPicksStrategyRefresh === 'function' ? StartKingPicksStrategyRefresh(max, strategyId) : StartKingPicksRefresh(max),
+  startTask: (max, strategyId) => {
+    if (typeof StartKingPicksStrategyRefresh === 'function') return StartKingPicksStrategyRefresh(max, strategyId)
+    if (strategyId === 'all') return StartKingPicksRefresh(max)
+    throw new Error('当前引擎无法按指定打法刷新，请重新打开软件后重试。')
+  },
   getTask: GetKingPicksRefreshTask,
   getDisplay: GetDisplayedKingPicks,
   getSnapshot: GetKingPicksSnapshot,
@@ -495,18 +535,37 @@ function internalCode(value) {
 }
 
 async function refresh() {
-  if (loading.value) return
+  if (loading.value || checkingStrategy.value || ruleBusy.value) return
   if (viewMode.value !== 'classic') {
+    const requested = selectedStrategy.value
     displayRevision++
     restoring.value = false
-    if (typeof GetKingPicksStrategies === 'function') {
-      loading.value = true; refreshError.value = ''; refreshStage.value = '正在核对所选策略配置'; refreshProgress.value = 0
-      const ready = await loadStrategies()
-      if (disposed) return
-      loading.value = false
-      if (!ready) { refreshError.value = strategyCatalogError.value || '未能读取策略配置，请重试。'; return }
+    checkingStrategy.value = true
+    refreshError.value = ''
+    try {
+      if (typeof GetKingPicksStrategies === 'function') {
+        if (!await loadStrategies()) {
+          if (!disposed) refreshError.value = strategyCatalogError.value || '未能核实策略配置，请重试。'
+          return
+        }
+      } else if (requested !== 'all') {
+        refreshError.value = '无法核实所选打法，请重新打开软件后重试。'
+        return
+      }
+      if (disposed || loading.value) return
+      const choice = strategies.value.find(item => item.id === requested && item.enabled)
+      if (requested !== 'all' && !choice) {
+        refreshError.value = '所选打法已停用或移除，请重新选择。'
+        return
+      }
+      const fingerprint = strategyFingerprints.value[requested] || choice?.strategyFingerprint || ''
+      const accepted = await refreshController.start(maxPerBoard.value, requested, choice?.version || '', fingerprint)
+      if (accepted && !disposed && pinnedStrategy.value && selectedStrategy.value === requested) {
+        selectedStrategy.value = pinnedStrategy.value
+      }
+    } finally {
+      checkingStrategy.value = false
     }
-    await refreshController.start(maxPerBoard.value, selectedStrategy.value, selectedStrategyVersion.value, selectedStrategyFingerprint.value)
     return
   }
   loading.value = true; refreshError.value = ''
@@ -557,9 +616,14 @@ async function syncSavedResults(refreshDisplay = true) {
     if (!canSyncSavedResults()) return
     const status = await GetEngineStatus().catch(() => ({ state: 'unavailable', ready: false }))
     if (disposed) return
+    const becameReady = !engine.value?.ready && status?.ready
     engine.value = status
     if (!status?.ready) { startupPolls++; return }
-    startupPolls = 0
+    if (typeof GetKingPicksStrategies === 'function' && (becameReady || !catalogVerified.value || strategyCatalogError.value)) {
+      void loadStrategies()
+    }
+    const waitingForCatalog = typeof GetKingPicksStrategies === 'function' && (!catalogVerified.value || strategyCatalogError.value)
+    startupPolls = waitingForCatalog ? startupPolls + 1 : 0
     if (refreshDisplay) await restoreDisplayed()
     if (disposed) return
     const background = await GetStockKingBackgroundStatus().catch(() => null)
@@ -567,7 +631,9 @@ async function syncSavedResults(refreshDisplay = true) {
   } finally {
     savedSyncInFlight = false
     if (!disposed && pageActive.value) {
-      const delay = document.visibilityState !== 'hidden' && !engine.value?.ready && startupPolls < 45 ? 2000 : 30000
+      const needsCatalog = typeof GetKingPicksStrategies === 'function' && (!catalogVerified.value || strategyCatalogError.value)
+      const retrySoon = (!engine.value?.ready && startupPolls < 45) || (engine.value?.ready && needsCatalog && startupPolls < 5)
+      const delay = document.visibilityState !== 'hidden' && retrySoon ? 2000 : 30000
       savedSyncTimer = setTimeout(syncSavedResults, delay)
     }
   }
@@ -746,7 +812,7 @@ async function toggleRecommendations(value) {
 
 onBeforeMount(async () => {
   readSnapshot()
-  void loadStrategies()
+  void syncSavedResults(false)
   const preferences = Promise.allSettled([
     GetStockKingBackgroundLearning().then(value => { if (!disposed) backgroundEnabled.value = value }),
     GetStockKingAutoRecommendations().then(value => { if (!disposed) recommendationsEnabled.value = value }),
@@ -754,7 +820,6 @@ onBeforeMount(async () => {
   await restoreDisplayed()
   if (disposed || !pageActive.value) return
   refreshController.resume()
-  void syncSavedResults(false)
   await preferences
 })
 onBeforeUnmount(() => {
@@ -764,7 +829,9 @@ onBeforeUnmount(() => {
   if (savedSyncTimer !== null) clearTimeout(savedSyncTimer)
 })
 onActivated(() => {
+  const returning = !pageActive.value
   pageActive.value = true
+  if (returning) void loadStrategies({ invalidate: true })
   updatePremarketClock()
   if (!restoring.value && savedSyncTimer === null) {
     restoring.value = true
@@ -797,10 +864,18 @@ onDeactivated(() => {
       <n-button v-if="viewMode === 'adaptive'" secondary @click="openRecommendationRecords">本轮记录</n-button>
       <n-button v-if="viewMode === 'adaptive' && !viewingHistory" secondary @click="reviewFilter=null; viewMode='reviews'">核验结果</n-button>
       <n-button v-if="viewMode !== 'adaptive'" secondary @click="showCurrentPicks">返回精选</n-button>
-      <label v-if="viewMode !== 'classic'" class="strategy-picker">下次刷新策略<select v-model="selectedStrategy" :disabled="loading || !!ruleBusy" aria-label="下次刷新策略"><option value="all">全部打法 · 合计最多五只</option><option v-for="strategy in enabledStrategies" :key="strategy.id" :value="strategy.id">{{ strategy.name }} · v{{ strategy.version }}</option></select></label>
-      <n-button type="primary" :loading="loading" title="重新获取行情并在本地计算，成功保存后显示" @click="refresh">刷新扫描</n-button>
+      <label v-if="viewMode !== 'classic'" class="strategy-picker">下次刷新策略
+        <select v-model="selectedStrategy" :disabled="!!ruleBusy" aria-label="下次刷新策略">
+          <option v-if="pinnedStrategy" :value="pinnedStrategy">置顶 · {{ pinChoice?.name || pinnedStrategy }}{{ pinUnavailable ? '（不可用）' : '' }}</option>
+          <option value="all">全部打法 · 合计最多五只</option>
+          <option v-for="strategy in otherChoices" :key="strategy.id" :value="strategy.id">{{ strategy.name }}{{ strategy.version ? ' · v' + strategy.version : '' }}</option>
+        </select>
+      </label>
+      <n-button v-if="viewMode !== 'classic' && selectedStrategy !== 'all'" size="small" :disabled="!!ruleBusy" @click="toggleStrategyPin">{{ selectedStrategy === pinnedStrategy ? '取消置顶' : '置顶此打法' }}</n-button>
+      <n-button type="primary" :loading="loading || checkingStrategy" :disabled="!!ruleBusy" title="重新获取行情并在本地计算，成功保存后显示" @click="refresh">刷新扫描</n-button>
     </header>
     <n-alert v-if="strategyCatalogError" type="warning" :show-icon="false">策略列表读取失败：{{ strategyCatalogError }}<n-button text size="small" @click="loadStrategies">重试</n-button></n-alert>
+    <n-alert v-if="pinError" type="warning" :show-icon="false">{{ pinError }}</n-alert>
     <n-alert v-if="refreshError" type="warning" :show-icon="false" class="sync-alert">更新未完成：{{ refreshError }}</n-alert>
     <n-alert v-if="refreshNotice" type="info" :show-icon="false" class="sync-alert">{{ refreshNotice }}</n-alert>
     <n-alert v-if="viewingHistory || (!engine.ready && !loading)" type="warning" :show-icon="false" class="sync-alert"><span>{{ viewingHistory ? '正在浏览历史快照' : (engine.message || '引擎正在启动，已保存推荐可以继续查看。') }}</span><n-button v-if="viewingHistory" size="tiny" text @click="returnToDisplayed">返回当前</n-button></n-alert>

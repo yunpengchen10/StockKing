@@ -13,6 +13,7 @@ import * as premarket from './premarket.mjs'
 import * as opportunityDisplay from './opportunityDisplay.mjs'
 import * as themeDisplay from './themeDisplay.mjs'
 import * as customStockScreen from './customStockScreen.mjs'
+import * as picksStrategyCatalog from './picksStrategyCatalog.mjs'
 
 const flush = async () => { for (let n = 0; n < 30; n++) await Promise.resolve(); await vue.nextTick() }
 
@@ -35,13 +36,252 @@ const snapshot = (generatedAt, source = 'scheduled') => ({
 const oldSnapshot = () => snapshot('2026-07-13T10:30:00+08:00', 'manual')
 const latestSnapshot = () => snapshot('2026-10-13T10:30:00+08:00')
 
+const builtins = [
+  ['trend_space', '趋势空间', '1'], ['theme_lead', '题材先手', '2'],
+  ['divergence_strength', '分歧转强', '2'], ['countertrend_leader', '逆势领涨', '2'],
+].map(([id, name, version]) => ({ id, name, version, builtin: true, enabled: true }))
+const custom = { id: 'custom.pinned', name: '自定义观察', version: '1', builtin: false, enabled: true }
+function strategyCatalog(extra = []) {
+  const items = [...builtins, ...extra].map(item => ({ ...item }))
+  return { items, availableFields: {}, defaultStrategyId: 'all', defaultStrategyFingerprint: 'all-v1',
+    strategyFingerprints: Object.fromEntries(items.map(item => [item.id, item.id + '-' + item.version])) }
+}
+const strategySelect = '下次刷新策略'
+const pinAction = '置顶此打法', unpinAction = '取消置顶'
+
+test('the first render offers all four local strategies while the engine starts and a ready engine restores the catalog', async () => {
+  let ready = false, calls = 0
+  const mounted = mountPicks({ GetEngineStatus: async () => ({ready}),
+    GetKingPicksStrategies: async () => {
+      calls++
+      if (!ready) throw new Error('Daily 正在启动')
+      return strategyCatalog([custom])
+    },
+  })
+  try {
+    assert.deepEqual(new Set(mounted.options(strategySelect)), new Set(['all', ...builtins.map(s => s.id)]))
+    await flush()
+    const before = calls
+    ready = true
+    await mounted.runTimer(2000)
+    assert.ok(calls > before)
+    assert.ok(mounted.options(strategySelect).includes(custom.id))
+    assert.equal(mounted.state().selectedStrategy, 'all')
+  } finally { mounted.dispose() }
+})
+
+test('a pinned strategy survives restart, a temporary choice survives rejection and is consumed by one accepted scan', async () => {
+  const stored = new Map(), starts = []
+  let reject = false, first = true
+  const api = { GetKingPicksStrategies: async () => strategyCatalog(),
+    StartKingPicksStrategyRefresh: async (_, id) => {
+      starts.push(id)
+      if (reject) throw new Error('扫描繁忙')
+      const stamp = first ? '2026-11-23T10:01:00+08:00' : '2026-11-23T10:05:00+08:00'
+      first = false
+      return { task_id: 'scan-' + starts.length, status: 'completed', strategyId: id,
+        strategyVersion: builtins.find(item => item.id === id).version, result: snapshot(stamp, 'manual') }
+    } }
+  let mounted = mountPicks(api, null, null, stored)
+  try {
+    await flush()
+    mounted.state().selectedStrategy = 'theme_lead'; await flush()
+    await mounted.click(pinAction)
+    mounted.state().selectedStrategy = 'countertrend_leader'; await flush()
+    await mounted.click(pinAction)
+    mounted.dispose(); mounted = mountPicks(api, null, null, stored)
+    await flush()
+    assert.equal(mounted.state().selectedStrategy, 'countertrend_leader')
+    assert.deepEqual(mounted.options(strategySelect).slice(0, 2), ['countertrend_leader', 'all'])
+    assert.deepEqual(starts, [])
+    mounted.state().selectedStrategy = 'divergence_strength'; await flush()
+    reject = true; await mounted.state().refresh(); await flush()
+    assert.equal(mounted.state().selectedStrategy, 'divergence_strength')
+    reject = false; await mounted.state().refresh(); await flush()
+    assert.equal(mounted.state().selectedStrategy, 'countertrend_leader')
+    await mounted.state().refresh(); await flush()
+    assert.deepEqual(starts, ['divergence_strength', 'divergence_strength', 'countertrend_leader'])
+    await mounted.click(unpinAction)
+    mounted.dispose(); mounted = mountPicks(api, null, null, stored)
+    await flush()
+    assert.equal(mounted.state().selectedStrategy, 'all')
+    assert.equal(starts.length, 3)
+  } finally { mounted.dispose() }
+})
+
+test('the last verified catalog and pinned custom choice survive restart, and a disabled rule cannot launch an all-strategy scan', async () => {
+  const stored = new Map(), lateCatalog = deferred(), starts = []
+  const api = { GetKingPicksStrategies: async () => strategyCatalog([custom]),
+    StartKingPicksStrategyRefresh: async (_, id) => { starts.push(id); throw new Error('unexpected launch') } }
+  let mounted = mountPicks(api, null, null, stored)
+  try {
+    await flush()
+    mounted.state().selectedStrategy = custom.id; await flush()
+    await mounted.click(pinAction)
+    mounted.dispose()
+    mounted = mountPicks({ ...api, GetKingPicksStrategies: () => lateCatalog.promise }, null, null, stored)
+    assert.ok(mounted.options(strategySelect).includes(custom.id))
+    assert.equal(mounted.state().selectedStrategy, custom.id)
+    lateCatalog.resolve(strategyCatalog([{ ...custom, enabled: false }]))
+    await flush()
+    assert.equal(mounted.state().selectedStrategy, custom.id)
+    assert.match(mounted.visibleText(), /不可用|停用/)
+    await mounted.state().refresh(); await flush()
+    assert.deepEqual(starts, [])
+  } finally { lateCatalog.resolve(null); mounted.dispose() }
+})
+
+test('catalog reads that predate a strategy mutation cannot restore an outdated enabled rule', async () => {
+  const old = deferred()
+  let reads = 0
+  const mounted = mountPicks({ GetKingPicksStrategies: () => {
+    reads++
+    return reads === 1 ? old.promise : Promise.resolve(strategyCatalog([{ ...custom, enabled: false }]))
+  } })
+  try {
+    await flush()
+    assert.equal(reads, 1)
+    const updated = mounted.state().loadStrategies({ invalidate: true })
+    await updated; await flush()
+    old.resolve(strategyCatalog([custom])); await flush()
+    assert.equal(mounted.options(strategySelect).includes(custom.id), false)
+    assert.ok(!mounted.state().strategyCatalogError)
+  } finally { old.resolve(null); mounted.dispose() }
+})
+
+test('an unpinned custom rule disabled during the preflight read aborts that click and restores the pin', async () => {
+  const preflight = deferred(), starts = []
+  let block = false
+  const mounted = mountPicks({ GetKingPicksStrategies: () => block ? preflight.promise : Promise.resolve(strategyCatalog([custom])),
+    StartKingPicksStrategyRefresh: async (_, id) => { starts.push(id); throw new Error('unexpected launch') } })
+  try {
+    await flush()
+    mounted.state().selectedStrategy = 'trend_space'; await flush(); await mounted.click(pinAction)
+    mounted.state().selectedStrategy = custom.id; await flush()
+    block = true
+    const sending = mounted.state().refresh()
+    preflight.resolve(strategyCatalog([{ ...custom, version: '2', enabled: false }]))
+    await sending; await flush()
+    assert.deepEqual(starts, [])
+    assert.equal(mounted.state().selectedStrategy, 'trend_space')
+    assert.ok(mounted.state().refreshError)
+  } finally { preflight.resolve(null); mounted.dispose() }
+})
+
+test('an incomplete catalog during a manual refresh keeps the last verified choice and sends no scan', async () => {
+  const starts = []
+  let valid = true
+  const mounted = mountPicks({ GetKingPicksStrategies: async () => valid ? strategyCatalog([custom]) : {items: []},
+    StartKingPicksStrategyRefresh: async (_, id) => { starts.push(id); throw new Error('unexpected launch') } })
+  try {
+    await flush()
+    mounted.state().selectedStrategy = custom.id; await flush()
+    valid = false
+    await mounted.state().refresh(); await flush()
+    assert.deepEqual(starts, [])
+    assert.equal(mounted.state().selectedStrategy, custom.id)
+    assert.ok(mounted.options(strategySelect).includes(custom.id))
+    assert.ok(mounted.state().refreshError)
+  } finally { mounted.dispose() }
+})
+
+test('a click uses the strategy selected at that moment and a later manual choice survives the receipt', async () => {
+  const preflight = deferred(), starts = [], receipt = deferred()
+  let block = false
+  const mounted = mountPicks({ GetKingPicksStrategies: () => block ? preflight.promise : Promise.resolve(strategyCatalog()),
+    StartKingPicksStrategyRefresh: (_, id) => { starts.push(id); return receipt.promise } })
+  try {
+    await flush()
+    mounted.state().selectedStrategy = 'trend_space'; await flush(); await mounted.click(pinAction)
+    mounted.state().selectedStrategy = 'theme_lead'; await flush()
+    block = true
+    const first = mounted.state().refresh()
+    const duplicate = mounted.state().refresh()
+    await flush()
+    mounted.state().selectedStrategy = 'countertrend_leader'; await flush()
+    preflight.resolve(strategyCatalog())
+    await flush()
+    assert.deepEqual(starts, ['theme_lead'])
+    receipt.resolve({ task_id: 'chosen', status: 'completed', strategyId: 'theme_lead',
+      strategyVersion: '2', result: latestSnapshot() })
+    await Promise.all([first, duplicate]); await flush()
+    assert.equal(mounted.state().selectedStrategy, 'countertrend_leader')
+    assert.deepEqual(starts, ['theme_lead'])
+  } finally { preflight.resolve(null); receipt.resolve(null); mounted.dispose() }
+})
+
+test('persistent pin write failure leaves the previous pin selected on restart', async () => {
+  const stored = new Map(), api = { GetKingPicksStrategies: async () => strategyCatalog() }
+  let mounted = mountPicks(api, null, null, stored)
+  try {
+    await flush()
+    mounted.state().selectedStrategy = 'trend_space'; await flush()
+    await mounted.click(pinAction)
+    const set = stored.set.bind(stored)
+    stored.set = (...args) => {
+      if (args[0] === picksStrategyCatalog.PINNED_STRATEGY_KEY) throw new Error('QuotaExceededError')
+      return set(...args)
+    }
+    mounted.state().selectedStrategy = 'theme_lead'; await flush()
+    await mounted.click(pinAction)
+    assert.ok(mounted.visibleText().includes(pinAction))
+    mounted.dispose()
+    mounted = mountPicks(api, null, null, stored); await flush()
+    assert.equal(mounted.state().selectedStrategy, 'trend_space')
+  } finally { mounted.dispose() }
+})
+
+test('recovering an older unfinished task retains the pinned next strategy without launching another task', async () => {
+  const stored = new Map(), pending = deferred(), polled = [], starts = []
+  const api = { GetKingPicksStrategies: async () => strategyCatalog(),
+    StartKingPicksStrategyRefresh: async (_, id) => { starts.push(id); throw new Error('unexpected launch') } }
+  let mounted = mountPicks(api, null, null, stored)
+  try {
+    await flush()
+    mounted.state().selectedStrategy = 'trend_space'; await flush()
+    await mounted.click(pinAction)
+    mounted.dispose()
+    const timestamp = Date.now()
+    stored.set(refresh.REFRESH_TASK_KEY, JSON.stringify({ task_id:'pending-other', strategyId:'theme_lead',
+      strategyVersion:'2', startedAt:timestamp }))
+    mounted = mountPicks({ ...api, GetKingPicksRefreshTask: id => { polled.push(id); return pending.promise } },
+      null, timestamp, stored)
+    await flush()
+    assert.deepEqual(polled, ['pending-other'])
+    assert.equal(mounted.state().selectedStrategy, 'trend_space')
+    pending.resolve({status:'completed',strategyId:'theme_lead',strategyVersion:'2',result:latestSnapshot()})
+    await flush()
+    assert.equal(mounted.state().selectedStrategy, 'trend_space')
+    assert.deepEqual(starts, [])
+  } finally { pending.resolve(null); mounted.dispose() }
+})
+
+test('the legacy scan bridge never substitutes all strategies for a specific choice', async () => {
+  let calls = 0
+  const mounted = mountPicks({ GetKingPicksStrategies: async () => strategyCatalog(),
+    StartKingPicksRefresh: async () => {
+      calls++; return {task_id: 'legacy', status:'completed', result:snapshot('2026-11-23T10:10:00+08:00')}
+    } })
+  try {
+    await flush()
+    mounted.state().selectedStrategy = 'theme_lead'; await flush()
+    await mounted.state().refresh(); await flush()
+    assert.equal(calls, 0)
+    mounted.state().selectedStrategy = 'all'; await flush()
+    await mounted.state().refresh(); await flush()
+    assert.equal(calls, 1)
+  } finally { mounted.dispose() }
+})
+
 test('a task already published before a newer global round remains its own visible snapshot with return to current', async () => {
   const newer=snapshot('2026-11-19T11:00:00+08:00'), older=snapshot('2026-11-19T10:59:00+08:00')
   publish(newer,'new-all',[publishedRow(1,'600002','较新全局结果',newer.generatedAt)])
   publish(older,'selected-theme',[publishedRow(1,'600001','刚完成指定打法',older.generatedAt)])
   Object.assign(newer,{displayRunId:'new-all'});Object.assign(newer.adaptive.publishedPicks,{strategyId:'all'})
   Object.assign(older,{displayRunId:'selected-theme'});Object.assign(older.adaptive.publishedPicks,{strategyId:'theme_lead',strategyVersion:'1'})
-  const mounted=mountPicks({GetDisplayedKingPicks:async()=>newer,
+  const oldCatalog = strategyCatalog()
+  oldCatalog.items.find(item => item.id === 'theme_lead').version = '1'
+  const mounted=mountPicks({GetDisplayedKingPicks:async()=>newer,GetKingPicksStrategies:async()=>oldCatalog,
     StartKingPicksStrategyRefresh:async()=>({task_id:'theme',status:'pending',strategyId:'theme_lead',strategyVersion:'1'}),
     GetKingPicksRefreshTask:async()=>({status:'completed',strategyId:'theme_lead',strategyVersion:'1',resultPersisted:true,publishedRunId:'selected-theme',displayRunId:'new-all'}),
     GetKingPicksSnapshot:async id=>{assert.equal(id,'selected-theme');return{run_id:id,result:older.adaptive}},
@@ -70,7 +310,9 @@ test('strategy choice applies to the next scan while current published labels an
   const fresh=structuredClone(saved);fresh.generatedAt='2026-11-19T11:00:00+08:00';fresh.adaptive.generatedAt=fresh.generatedAt;fresh.adaptive.run_id='strategy-new';fresh.displayRunId='strategy-new'
   Object.assign(fresh.adaptive.publishedPicks,{runId:'strategy-new',strategyId:'theme_lead',strategyName:'题材领涨'})
   const starts=[]
-  const mounted=mountPicks({GetDisplayedKingPicks:async()=>saved,GetKingPicksStrategies:async()=>({items:[{id:'theme_lead',name:'题材领涨',version:'1',enabled:true,builtin:true}]}),
+  const oldCatalog = strategyCatalog()
+  Object.assign(oldCatalog.items.find(item => item.id === 'theme_lead'), { name: '题材领涨', version: '1' })
+  const mounted=mountPicks({GetDisplayedKingPicks:async()=>saved,GetKingPicksStrategies:async()=>oldCatalog,
     StartKingPicksStrategyRefresh:async(max,id)=>{starts.push([max,id]);return {task_id:'strategy-job',status:'pending',strategyId:id,strategyVersion:'1'}},
     GetKingPicksRefreshTask:async()=>({status:'completed',strategyId:'theme_lead',strategyVersion:'1',result:fresh}),
   })
@@ -96,7 +338,7 @@ test('strategy choice applies to the next scan while current published labels an
 test('imported algorithms require saved-data preview and explicit enabling without changing recommendations', async () => {
   const saved=snapshot('2026-11-19T10:30:00+08:00');publish(saved,'unchanged',[publishedRow(1,'600002','已发布股票',saved.generatedAt)])
   const rule={id:'custom.mine',name:'我的打法',version:'1',ruleFingerprint:'definition-1',enabled:false,builtin:false},calls=[]
-  const mounted=mountPicks({GetDisplayedKingPicks:async()=>saved,GetKingPicksStrategies:async()=>({items:[rule],availableFields:['rewardRisk']}),
+  const mounted=mountPicks({GetDisplayedKingPicks:async()=>saved,GetKingPicksStrategies:async()=>({...strategyCatalog([rule]),availableFields:['rewardRisk']}),
     ImportKingPicksStrategy:async definition=>{calls.push('import');assert.equal(definition.id,rule.id);return{strategy:rule}},
     PreviewKingPicksStrategy:async(id,run)=>{calls.push('preview');assert.equal(id,rule.id);assert.equal(run,'unchanged');return{status:'previewed',strategyId:id,sourceRunId:run,previewReceipt:{ruleVersion:'1',fingerprint:'definition-1'},items:[{code:'600099',name:'试跑样本',reasons:['试跑理由']}]}},
     SetKingPicksStrategyEnabled:async(id,enabled,version,fingerprint)=>{calls.push(enabled?'enable':'disable');assert.equal(id,rule.id);assert.equal(version,'1');assert.equal(fingerprint,'definition-1');rule.enabled=enabled;return{strategy:{...rule}}},
@@ -671,8 +913,8 @@ function mountDetailedPicks(...args) {
 // Exercise the real setup, template, and KeepAlive lifecycle without a browser
 // or Wails. Every timer, including those used by the imported utilities, is
 // controlled here so unresolved bridge calls cannot keep the test runner alive.
-function mountPicks(api = {}, cached = null, now = null) {
-  const timers = new Map(), stored = new Map()
+function mountPicks(api = {}, cached = null, now = null, stored = new Map()) {
+  const timers = new Map()
   let nextTimer = 0, instance, ledgerInstance, ledgerStocks = []
   const clock = {
     setTimeout: (callback, delay) => { const id = ++nextTimer; timers.set(id, { callback, delay }); return id },
@@ -717,6 +959,7 @@ function mountPicks(api = {}, cached = null, now = null) {
     '../utils/opportunityDisplay.mjs': opportunityDisplay,
     '../utils/themeDisplay.mjs': themeDisplay,
     '../utils/customStockScreen.mjs': customStockScreen,
+    '../utils/picksStrategyCatalog.mjs': picksStrategyCatalog,
     '../utils/picksRefresh.mjs': {
       ...refresh,
       createPicksRefreshController: options => refresh.createPicksRefreshController({ ...options, setTimer: clock.setTimeout, clearTimer: clock.clearTimeout }),
@@ -786,6 +1029,14 @@ function mountPicks(api = {}, cached = null, now = null) {
       ? [element.children.find(child => child.type === 'summary')].filter(Boolean) : element.children
     return `${element.text}${children.map(visibleTextOf).join('')}`
   }
+  function findNode(element, predicate) {
+    if (predicate(element)) return element
+    for (const child of element.children) {
+      const found = findNode(child, predicate)
+      if (found) return found
+    }
+    return null
+  }
   return {
     active, timers, storage,
     state: () => instance.setupState,
@@ -794,6 +1045,18 @@ function mountPicks(api = {}, cached = null, now = null) {
     setNow(value) { now = value },
     text: () => textOf(root),
     visibleText: () => visibleTextOf(root),
+    async click(text) {
+      const button = findNode(root, el => typeof el.props.onClick === 'function' && visibleTextOf(el).trim() === text)
+      assert.ok(button, 'missing action ' + text)
+      assert.ok(!button.props.disabled, 'disabled action ' + text)
+      await button.props.onClick()
+      await flush()
+    },
+    options(label) {
+      const select = findNode(root, el => el.type === 'select' && el.props['aria-label'] === label)
+      assert.ok(select, 'missing selector ' + label)
+      return select.children.filter(el => el.type === 'option').map(el => el.props.value)
+    },
     async runTimer(delay) {
       const timer = [...timers].find(([, item]) => item.delay === delay)
       assert.ok(timer, `expected a ${delay} ms timer`)
