@@ -515,6 +515,42 @@ class LocalOpportunityService(DailyOpportunityService):
                 [codes[start:start+20] for start in range(0, len(codes), 20)], 15)
             quotes = {code: quote for batch in batches for code, quote in batch.items()}
             completed = self.clock()
+            all_strategies = (getattr(self, '_strategy_context', None) or {}).get('id', 'all') == 'all'
+            auction_mode = slot == '0925' or (slot == 'live' and all_strategies
+                and time(9,25) <= objective_at.time() < time(9,30))
+            if auction_mode:
+                from .opening_auction import build_auction
+                from src.services.akshare_context import for_stocks
+                # Starting from a directory, also query today's opening prints for names
+                # outside the prior-session technical research queue.
+                ordered = {row['code']: row for row in [*queued, *clean(frame.to_dict('records'))]}
+                additional = [code for code in ordered if not (quotes.get(code) or {}).get('opening_print')]
+                if additional and completed.time() < time(9,30):
+                    settle = completed.replace(hour=9, minute=25, second=5, microsecond=0)
+                    if completed < settle:
+                        self.sleeper((settle-completed).total_seconds())
+                    refreshed = fetch_batch('auction_prints', self._quotes,
+                        [additional[i:i+20] for i in range(0,len(additional),20)], 25, reserve=0)
+                    for batch in refreshed:
+                        quotes.update(batch)
+                completed = self.clock()
+                if (completed.time() >= time(9,30) or (target_at and run.get('official')
+                        and (completed-datetime.fromisoformat(target_at)).total_seconds() >= 120)):
+                    raise ValueError('竞价轮次已过期，未采用随后行情')
+                if bundles:
+                    verified_codes = [code for code in ordered if (quotes.get(code) or {}).get('opening_print')]
+                    contexts = for_stocks(bundles[0], verified_codes, completed)
+                items, report = build_auction(list(ordered.values()), quotes, contexts, completed, top_n, daily=daily)
+                run.update(auctionCandidates=items, auctionAssessment=report, candidates=items,
+                    primaryObjective='opening_auction_selection', status='completed_observations',
+                    recommendationPolicy={'version':'opening-auction-v1', 'validationStatus':'unvalidated_rules'},
+                    message=f'09:25集合竞价核实{report["validatedPrintCount"]}只成交，精选{len(items)}只。')
+                quality.update(deep_research_count=report['validatedPrintCount'], opening_evidence=report,
+                    quote_coverage={'requested':len(ordered),'fresh':report['validatedPrintCount'],
+                                    'missing':len(ordered)-report['validatedPrintCount']})
+                run['cutoff_at'] = run['delivery']['decision_at'] = completed.isoformat()
+                run['delivery']['expires_at'] = completed.replace(hour=9,minute=30,second=0,microsecond=0).isoformat()
+                return
             if target_at and run.get('official') and (completed-datetime.fromisoformat(target_at)).total_seconds() >= 120:
                 raise ValueError('错过计划时点，不使用后续行情补造盘前推荐')
             if opening_phase(completed) is None:
@@ -620,6 +656,10 @@ class LocalOpportunityService(DailyOpportunityService):
             emotion = self._observe_market_emotion(frame, self.clock())
             quality['marketQuoteEnrichment'] = frame.attrs.get('market_quote_enrichment', {})
         if self.opportunity_research:
+            from .opportunity_discovery import hot_stock_seeds, prioritize_hot_stocks
+            # Freeze cross-sectional heat now. Slow theme/flow requests cannot
+            # refresh a quote or erase a leader already seen during this scan.
+            heat_seeds = hot_stock_seeds(frame, self.clock(), research_queue_limit(len(frame)))
             from .market_context import build_market_brief, event_candidate_codes, prioritize_market_queue
             quality['marketContext'] = {key: {name: (market_context_packet.get(key) or {}).get(name)
                 for name in ('status', 'source', 'sourceTime', 'observedAt', 'gaps')}
@@ -680,6 +720,10 @@ class LocalOpportunityService(DailyOpportunityService):
                 self.clock(), research_queue_limit(len(frame)))
             quality['marketContext']['eventSeedCount'] = len(event_candidate_codes(market_context_packet, self.clock()))
         if self.opportunity_research:
+            queued = clean(prioritize_hot_stocks(queued, heat_seeds, research_queue_limit(len(frame))))
+            run['marketHeatEvidence'] = {row['code']: row['marketHeatEvidence'] for row in heat_seeds}
+            quality['marketHeatDiscovery'] = {'researchOnly': True, 'count': len(heat_seeds),
+                'codes': [row['code'] for row in heat_seeds]}
             try:
                 quality['discoverySnapshotSaved'] = discovery_store.save(frame, discovery_at)
             except (OSError, ValueError, TypeError):
@@ -1498,7 +1542,7 @@ class LocalOpportunityService(DailyOpportunityService):
                 'meaning': '已处理可用证据；缺失样本仍待补齐，不等于模型已学习'}
         elif slot == 'weekly' and result.get('status') == 'audit_only':
             result['localTraining'] = SignalLearningService(self.yao.data_dir).train_and_evaluate(self.clock())
-        elif slot in ('live','0920','0940','0955','1030','1455'):
+        elif slot in ('live','0920','0925','0940','0955','1030','1455'):
             if result.get('themeBoard'):
                 from .theme_feedback import ThemeFeedbackStore
                 try:
@@ -1521,7 +1565,10 @@ class LocalOpportunityService(DailyOpportunityService):
         from .potential_picks import prepare_reference_assessment
         prepare_reference_assessment(result)
         context = getattr(self, '_strategy_context', None)
-        if context and result.get('status') in {'expired', 'completed_observations', 'no_candidates_with_coverage_limits'}:
+        if result.get('auctionAssessment'):
+            from .opening_auction import auction_publication
+            result['strategySelection'] = auction_publication(result)
+        elif context and result.get('status') in {'expired', 'completed_observations', 'no_candidates_with_coverage_limits'}:
             from .strategy_channels import build_strategy_publication
             # Build once from this scan and the rules captured at submission.
             # Frozen historical publications never run through this path.
@@ -1537,7 +1584,7 @@ class LocalOpportunityService(DailyOpportunityService):
                 result['publishedPickCount'] = len(publication['items']) if publication['status'] == 'published' else None
                 if publication.get('strategyId'):
                     result['strategySelection'] = {key: publication[key] for key in ('version', 'items',
-                        'strategyId', 'strategyName', 'strategyVersion', 'channels', 'ruleSnapshots', 'selectionPolicy')
+                        'strategyId', 'strategyName', 'strategyVersion', 'channels', 'ruleSnapshots', 'selectionPolicy', 'heatWatch')
                         if key in publication}
                     result['strategySelection'].update(sourceRunId=publication['runId'], sourceTime=publication['asOf'])
                 self.db.save_yao_run(clean(result))
@@ -1548,7 +1595,7 @@ class LocalOpportunityService(DailyOpportunityService):
         else:
             self.db.save_yao_run(clean(result))
         if (slot in ('live', '0940', '0955', '1030', '1455')
-                and not result.get('premarketAssessment')
+                and not (result.get('premarketAssessment') or result.get('auctionAssessment'))
                 and result.get('status') in ('completed_observations', 'no_candidates_with_coverage_limits')):
             from .history_maintenance import start_history_preparation
             codes = list(dict.fromkeys([*result.get('historyPreparationCodes', []),

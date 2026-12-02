@@ -15,9 +15,9 @@ $legacyTaskNames = @(
     'StockKing-YaoScout-Postclose'
 )
 $slots = @(
-    # Keep existing task identities. Initial lead is 10 minutes, not a proven
+    # The opening scan preloads ten minutes before pricing. This is not a proven
     # latency SLA. Engine records late_seconds and refuses expired publication.
-    @{ Name = '0922 Scan'; Time = '09:10'; Slot = '0920' },
+    @{ Name = '0925 Scan'; Time = '09:15'; Slot = '0925' },
     @{ Name = '0940 Scan'; Time = '09:30'; Slot = '0940' },
     @{ Name = '0955 Scan'; Time = '09:45'; Slot = '0955' },
     @{ Name = '1030 Scan'; Time = '10:20'; Slot = '1030' },
@@ -48,6 +48,9 @@ foreach ($slot in $slots) {
     $taskName = "$taskPrefix $($slot.Name)"
     if ($Uninstall) {
         Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
+        if ($slot.Slot -eq '0925') {
+            Unregister-ScheduledTask -TaskName "$taskPrefix 0922 Scan" -Confirm:$false -ErrorAction SilentlyContinue
+        }
         continue
     }
 
@@ -70,5 +73,9 @@ foreach ($slot in $slots) {
     if ($Disabled) { $settings.Enabled = $false }
     $userId = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
     $principal = New-ScheduledTaskPrincipal -UserId $userId -LogonType Interactive -RunLevel Limited
-    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description 'Stock King V1.1 local engine; Shanghai 09:20 watchlist, 09:40/09:55/10:30/14:55 fresh scans, 15:30 delayed reviews, Friday 15:45 gated learning. No LLM in picks.' -Force | Out-Null
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description 'Stock King V1.1 local engine; Shanghai 09:25 opening auction selection, 09:40/09:55/10:30/14:55 fresh scans, 15:30 delayed reviews, Friday 15:45 gated learning. No LLM in picks.' -Force | Out-Null
+    if ($slot.Slot -eq '0925') {
+        # Retire the previous opening job only after its replacement is registered.
+        Unregister-ScheduledTask -TaskName "$taskPrefix 0922 Scan" -Confirm:$false -ErrorAction SilentlyContinue
+    }
 }

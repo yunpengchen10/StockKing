@@ -4,7 +4,7 @@ set -eu
 APP="$1"
 STAMP="$(TZ=Asia/Shanghai date +%u-%H%M)"
 case "$STAMP" in
-  [1-5]-0910) SLOT=0920 ;;
+  [1-5]-0915) SLOT=0925 ;;
   [1-5]-0930) SLOT=0940 ;;
   [1-5]-0945) SLOT=0955 ;;
   [1-5]-1020) SLOT=1030 ;;

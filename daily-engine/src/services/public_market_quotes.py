@@ -284,6 +284,64 @@ def _with_price_limit_evidence(quote, observations, checked):
     return quote
 
 
+def opening_print(observations, checked):
+    """A completed opening cross can stay unchanged throughout the pre-open pause."""
+    checked = checked.astimezone(TZ)
+    if market_phase(checked) != 'opening_pause' or checked.weekday() >= 5:
+        return None
+    valid = []
+    for quote in observations:
+        try:
+            stamp = datetime.fromisoformat(quote['source_time'])
+            fetched = datetime.fromisoformat(quote['fetched_at'])
+            if (not stamp.tzinfo or not fetched.tzinfo or not stamp <= fetched <= checked
+                    or stamp.astimezone(TZ).date() != checked.date()
+                    or market_phase(stamp.astimezone(TZ)) != 'opening_pause'):
+                continue
+            price, opened, previous, amount, shares = (float(quote[key]) for key in
+                ('price', 'open', 'previous_close', 'amount_cny', 'volume_shares'))
+            if not all(math.isfinite(v) and v > 0 for v in (price, opened, previous, amount, shares)):
+                continue
+            if abs(price-opened) > .005 or any(abs(v-opened) > .011 for v in
+                    (quote['high'], quote['low']) if v > 0):
+                continue
+            # Tencent reports amount in ten-thousand-yuan units, sometimes rounded
+            # to a whole unit. Sina reports yuan. Never infer volume from amount.
+            rounding = 5000 if quote['source'] == 'tencent' else .01
+            if abs(amount-opened*shares) > rounding + shares*.005:
+                continue
+            valid.append(quote)
+        except (TypeError, ValueError, KeyError, OverflowError):
+            continue
+    if not valid or max(row['open'] for row in valid)-min(row['open'] for row in valid) > .005:
+        return None
+    row = max(valid, key=lambda q: (q['source_time'], q['source'] == 'sina'))
+    # Daily price bands can be known before the final print. Match an explicit
+    # same-session provider field to this security and its price basis.
+    limits = []
+    for other in observations:
+        try:
+            source = datetime.fromisoformat(other['source_time'])
+            available = datetime.fromisoformat(other['fetched_at'])
+            upper = other.get('limit_up')
+            if (other['source'] == 'tencent' and other['code'] == row['code'] and source.tzinfo and available.tzinfo
+                    and source.astimezone(TZ).date() == checked.date() and source <= available <= checked
+                    and abs(other['previous_close']-row['previous_close']) < .005
+                    and isinstance(upper, (int, float)) and math.isfinite(upper) and upper > row['previous_close']):
+                limits.append(other)
+        except (KeyError, ValueError, TypeError):
+            continue
+    bound = max(limits, key=lambda q: q['source_time']) if len({q['limit_up'] for q in limits}) == 1 else None
+    return {'kind': 'opening_print', 'code': row['code'], 'name': row['name'], 'price': row['open'],
+            'previousClose': row['previous_close'], 'amountCny': row['amount_cny'],
+            'volumeShares': row['volume_shares'], 'source': row['source'], 'sourceTime': row['source_time'],
+            'availableAt': row['fetched_at'], 'sourceUrl': row.get('source_url'),
+            'limitUp': bound['limit_up'] if bound else None, 'limitSource': bound['source'] if bound else None,
+            'limitSourceTime': bound['source_time'] if bound else None,
+            'limitAvailableAt': bound['fetched_at'] if bound else None,
+            'executionVerified': False}
+
+
 def _assess(code, results, checked):
     ranked = sorted([row for result in results for row in result['observations'] if row['code'] == code],
                     key=lambda row: (row['source_time'], row['transport'] == 'https'), reverse=True)
@@ -346,7 +404,7 @@ def _assess(code, results, checked):
             'same_market_date': same_day, 'phase': source_phase,
             'quote_usable_for_current_price_check': usable, 'order_book': book,
             'buy_side_liquidity_observed': bool(book and any(row['price'] > 0 and row['volume_shares'] > 0 for row in book['asks'])),
-            'execution_verified': False, 'issues': issues,
+            'execution_verified': False, 'opening_print': opening_print(ranked, checked), 'issues': issues,
             'cross_source_check': {'source': peer['source'], 'source_time': peer['source_time'], 'price': peer['price'],
                                    'time_difference_seconds': difference, 'synchronized': difference == 0,
                                    'prices_agree': agree} if peer else None}
@@ -419,7 +477,7 @@ def adapt_public_quote(batch, row):
     metadata.update({key: value for key, value in row.items() if key != 'quote'})
     quote = row['quote']
     if quote is None:
-        return {'code': row['code'], 'is_stale': True, 'execution_verified': False, 'public_quote_metadata': metadata}
+        return {'code': row['code'], 'is_stale': True, 'execution_verified': False, 'public_quote_metadata': metadata, 'opening_print': row.get('opening_print')}
     book = row.get('order_book')
     locked_limit_up = None
     if (row['quote_usable_for_current_price_check'] and quote.get('limit_up')
@@ -431,7 +489,7 @@ def adapt_public_quote(batch, row):
             'is_stale': not row['quote_usable_for_current_price_check'],
             'locked_limit_up': locked_limit_up,
             'quote_usable_for_current_price_check': row['quote_usable_for_current_price_check'],
-            'execution_verified': False, 'public_quote_metadata': metadata}
+            'execution_verified': False, 'public_quote_metadata': metadata, 'opening_print': row.get('opening_print')}
 
 
 def get_public_realtime_quote(code, **options):

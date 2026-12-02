@@ -358,12 +358,12 @@ class DailyOpportunityService:
         quality = {'critical_complete': False, 'source_time': None, 'source_time_meaning': '未知，提取时间不代替源时间',
             'quoteMaxAgeSeconds': 30, 'freshnessSettingStatus': 'engineering_default_not_latency_guarantee'}
         run['dataQuality'] = run['data_quality'] = quality
-        target = {'0920': (9, 20), '0940': (9, 40), '0955': (9, 55), '1030': (10, 30), '1455': (14, 55)}.get(slot)
+        target = {'0920': (9, 20), '0925': (9, 25), '0940': (9, 40), '0955': (9, 55), '1030': (10, 30), '1455': (14, 55)}.get(slot)
         run['delivery']['target_at'] = now.replace(hour=target[0], minute=target[1], second=0, microsecond=0).isoformat() if target else None
         try:
             if not is_market_open('cn', now.date()):
                 run['status'] = 'skipped_non_trading_day'
-            elif run['official'] and slot in ('0940','0955','1030') and target and (now-datetime.fromisoformat(run['delivery']['target_at'])).total_seconds() >= 120:
+            elif run['official'] and slot in ('0925','0940','0955','1030') and target and (now-datetime.fromisoformat(run['delivery']['target_at'])).total_seconds() >= 120:
                 run.update(status='missed_slot', message='错过计划时点，已记录遗漏；不使用后来的行情补造推荐')
             elif slot == 'weekly' and (now.weekday() != 4 or now.time() < time(15,45)):
                 run.update(status='not_due', message='周五15:45收盘后才运行学习')
@@ -377,8 +377,6 @@ class DailyOpportunityService:
                     'weightsChanged': False, 'promotion': '无成熟可比执行样本，不自动提升规则或编造绩效'}
                 self.db.save_yao_adaptive_state('daily-rules-audit-20260908', audit)
                 run.update(status='audit_only', review=audit)
-            elif slot == '0925':
-                run.update(status='retired_slot', message='盘前目标已调整为09:20；不再自动补发09:25候选')
             elif slot == '1455' and now.time() >= time(14, 57):
                 run.update(status='expired', message='14:57后不生成当日可执行建议，也不重试补发')
             elif slot == '0920' and now.time() >= time(9, 25):

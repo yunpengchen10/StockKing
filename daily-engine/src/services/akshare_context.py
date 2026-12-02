@@ -37,6 +37,21 @@ ENDPOINTS = {"financials": "stock_yjbb_em", "forecast": "stock_yjyg_em",
 DISCLOSURE_URL = 'https://np-anotice-stock.eastmoney.com/api/security/ann'
 
 
+def _announced_schedule(title):
+    """A full date tied grammatically to the announced event, never the notice date."""
+    if re.search(r'取消|延期|暂缓|更正|变更|拟于|预计|计划于', title):
+        return None
+    match = re.search(r'(?:将于|定于)(20\d{2})年(\d{1,2})月(\d{1,2})日'
+                      r'(?:线上|在线|公开|正式)?(?:召开|举行|举办|发布)'
+                      r'([^。；，]{0,24}(?:业绩说明会|产品发布会|投资者交流会|股东大会|股东会|新产品))', title)
+    if not match:
+        return None
+    try:
+        return date(*map(int, match.groups()[:3])).isoformat()
+    except ValueError:
+        return None
+
+
 def fetch_recent_disclosures(endpoint, params, timeout, *, getter=None):
     """One bounded page of the same public announcement API used by desktop.
 
@@ -341,6 +356,10 @@ def for_stock(bundle, code, cutoff):
                               ('industry', r'投产|量产|产业|投资|项目|技术|产品|批准|认证'),
                               ('policy', r'政策|补贴|补助')]
                 category = next((name for name, pattern in categories if re.search(pattern, title)), None)
+                scheduled = _announced_schedule(title)
+                if scheduled:
+                    category = category or 'scheduled'
+                    base.update(eventDate=scheduled, eventDateBasis='explicit_announcement_title')
                 if category is None:
                     continue
                 base.update(code=code, category=category, impact='neutral', title=title, body='',

@@ -18,7 +18,7 @@ export function channelWindowNote(channel, round, formatTime) {
   const d = channel.diagnostics
   if (d?.windowReady !== false || !d.earliestEligibleAt) return ''
   const earliest = '分钟窗口最早可评估时间 ' + formatTime(d.earliestEligibleAt)
-  return round?.official === true && ['0920', '0940'].includes(round.scanSlot)
+  return round?.official === true && ['0920', '0925', '0940'].includes(round.scanSlot)
     ? earliest + '。按计划首个完整窗口为 09:55。' : earliest
 }
 export const LEDGER_STATUS = {

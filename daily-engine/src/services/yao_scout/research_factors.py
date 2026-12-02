@@ -243,6 +243,7 @@ Known negative events are left to the independent precision risk gate.
 
 
 DISCLOSURE_CATEGORIES = {
+    'scheduled': r'业绩说明会|产品发布会|投资者交流会|股东大会|股东会|新产品',
     'order': r'中标|签订|签署|合同|订单',
     'industry': r'投产|量产|批准|认证|产品|技术|产业|投资|项目',
     'policy': r'实施|发布|印发|通知|政策|补贴|补助',
@@ -323,7 +324,7 @@ def event_factor(context, cutoff, *, half_life_sessions=None, calendar_provider=
                          and re.search(DISCLOSURE_CATEGORIES[event['category']], excerpt))
         packet = {key: event.get(key) for key in ('code', 'eventId', 'category', 'impact', 'source',
                   'sourceUrl', 'title', 'evidenceText', 'publishedAt', 'publishedDate',
-                  'firstSeenAt', 'availableAt', 'observedAt', 'availabilityBasis', 'evidenceScope')}
+                  'firstSeenAt', 'availableAt', 'observedAt', 'availabilityBasis', 'evidenceScope', 'eventDate', 'eventDateBasis')}
         packet.update(positiveCatalyst=bool(positive), researchCandidate=discovery, disclosedRiskTerms=risk_terms,
                       meaning='已披露文本与可知时间核验；类别标签不是收益保证')
         out['disclosureEvidence'].append(packet)

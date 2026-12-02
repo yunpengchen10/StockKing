@@ -35,6 +35,25 @@ def forecast():
         'type': '预增', 'metric': '归属净利润', 'changePct': 25}]}
 
 
+def test_heat_seed_survives_theme_rotation_without_calling_turnover_inflow():
+    from src.services.yao_scout.opportunity_discovery import hot_stock_seeds, prioritize_hot_stocks
+    data = frame(NOW, prices={'600008': 10.5, '600007': 10.8},
+                 amounts={'600008': 6.5e8, '600007': 1e10})
+    for quote in data.market_quote:
+        quote['previous_close'] = 10
+    data.loc[data.code == '600007', 'market_quote'].iloc[0]['is_stale'] = True
+    seeds = hot_stock_seeds(data, NOW, 8)
+    assert [item['code'] for item in seeds] == ['600008']
+    queued = [{'code': '600001'}, {'code': '600008', 'themeRole': 'mainline'}]
+    promoted = prioritize_hot_stocks(queued, seeds, 2)
+    assert promoted[0]['themeRole'] == 'mainline'
+    proof = promoted[0]['marketHeatEvidence']
+    assert proof['relativeToMarketPct'] == 5 and proof['comparisonCount'] == 7
+    assert proof['amountCny'] == 6.5e8 and proof['sourceTime'] == NOW.isoformat()
+    assert hot_stock_seeds(data, NOW + timedelta(seconds=31), 8) == []
+    assert hot_stock_seeds(data, NOW - timedelta(seconds=1), 8) == []
+
+
 @pytest.fixture(autouse=True)
 def local_calendar(monkeypatch):
     monkeypatch.setattr('src.services.yao_scout.research_factors._sessions',

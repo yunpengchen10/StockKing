@@ -30,7 +30,7 @@ _history_checked: dict[tuple[str, str], dict[tuple[Any, ...], datetime | None]] 
 _MAX_HISTORY_READS = 2
 _PROJECTION_VERSION = 1
 logger = logging.getLogger(__name__)
-_SCAN_MODES = tuple(f"king_{slot}" for slot in ("live", "0920", "0922", "0940", "0955", "1030", "1455"))
+_SCAN_MODES = tuple(f"king_{slot}" for slot in ("live", "0920", "0922", "0925", "0940", "0955", "1030", "1455"))
 _SHANGHAI_TZ = timezone(timedelta(hours=8))
 _VALID_STATUSES = {
     "completed_observations", "no_candidates_with_coverage_limits",
@@ -655,7 +655,7 @@ def displayable_run(run: Any, *, historical: bool = False) -> bool:
         return False
     if (run.get('publishedPicks') or {}).get('status') == 'superseded':
         return False
-    if run.get("scanSlot") in {"review", "weekly", "0925"}:
+    if run.get("scanSlot") in {"review", "weekly"}:
         return False
     if not isinstance(run.get("candidates"), list):
         return False
@@ -665,16 +665,24 @@ def displayable_run(run: Any, *, historical: bool = False) -> bool:
         # A valid daily branch cannot publish an unsupported or old opportunity
         # contract as a new result. Historical reads retain the recorded version.
         return False
+    if run.get('scanSlot') == '0925' or run.get('auctionAssessment'):
+        from src.services.yao_scout.opening_auction import displayable_auction
+        return displayable_auction(run)
     selection = run.get('strategySelection')
     if isinstance(selection, dict) and isinstance(selection.get('items'), list):
         publication = run.get('publishedPicks') or {}
+        heat_watch = selection.get('heatWatch')
+        has_watch = (isinstance(heat_watch, list) and bool(heat_watch)
+                     and all(isinstance(item, dict) and item.get('code') and item.get('source')
+                             and item.get('sourceTime') and item.get('reasons') for item in heat_watch))
         if (selection.get('sourceRunId') == (run.get('run_id') or run.get('runId'))
                 and selection.get('sourceTime') == (run.get('generatedAt') or run.get('as_of'))
                 and isinstance(selection.get('ruleSnapshots'), list)
                 and len(selection['items']) <= 5
                 and (run.get('dataQuality') or {}).get('snapshot_count', 0) > 0
-                and ((not historical and bool(selection['items'])) or (historical
-                    and publication.get('status') == 'published' and publication.get('items') == selection['items']))):
+                and ((not historical and (bool(selection['items']) or has_watch)) or (historical
+                    and publication.get('status') == 'published' and publication.get('items') == selection['items']
+                    and (not has_watch or heat_watch == publication.get('heatWatch'))))):
             return True
     if run.get('potentialAssessment'):
         from src.services.yao_scout.potential_picks import reference_assessment_valid

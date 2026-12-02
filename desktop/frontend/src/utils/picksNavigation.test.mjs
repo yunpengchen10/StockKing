@@ -17,6 +17,17 @@ function publication(runId, codes = ['600001'], asOf = '2026-10-08T10:30:00+08:0
 }
 const records = (...scans) => ({ recordsVersion: 'published-picks-v1', items: scans })
 
+test('a watch-only round keeps the shortlist and quote history empty', async () => {
+  const round = { ...publication('heat-only', []), heatWatch: [{ code: '002242' }] }
+  const mount = mountLedger({ GetStockKingRecommendationHistory: async () => records(round),
+    GetStockKingRecordQuotes: async () => ({ quotes: {} }) })
+  try {
+    await flush()
+    assert.match(mount.text(), /本轮发布了空名单。高热度风向标 1 只/)
+    assert.deepEqual(mount.state().quoteCodes, [])
+  } finally { mount.dispose() }
+})
+
 test('channel filtering uses frozen hits and keeps both channel ranks, source and the original recommendation price', async () => {
   const round = publication('channels', ['600001', '600002'])
   const legacy = publication('legacy', ['600003'])

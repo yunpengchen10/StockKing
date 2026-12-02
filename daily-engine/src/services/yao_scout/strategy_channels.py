@@ -13,6 +13,7 @@ import re
 import sqlite3
 
 from .limit_entry import assess_limit_entry
+from . import intraday_conviction
 from .next_day_watch import number, timestamp
 from .potential_picks import (select_potential_picks, _candidate_rows, _blocked_codes,
                               _valid_reference_metadata, VERSION as POTENTIAL_VERSION)
@@ -20,8 +21,10 @@ from .research_policy import DEFAULT_PARAMETERS
 from .theme_rotation import _invalid_quote_evidence
 from src.services.public_market_quotes import market_phase
 
-VERSION = 'strategy-channels-v2'
+VERSION = 'strategy-channels-v3'
 BUILTINS = (
+    {'id': 'flow_heat', 'name': '资金与热点', 'version': '1',
+     'description': '连续竞价中按有源时的个股及行业资金、相对强度、热度及已知催化排序'},
     {'id': 'trend_space', 'name': '趋势空间', 'version': '1',
      'description': '复用原趋势空间规则，均线多头，已记录压力空间覆盖支撑及波动风险，按风险空间排序'},
     {'id': 'theme_lead', 'name': '题材先手', 'version': '3',
@@ -112,6 +115,11 @@ def catalog_rules(custom_rules=()):
         'maximumGapSeconds', 'minimumPeersExcludingSelf', 'alignmentSeconds', 'anchorFractions')}
     sequence_parameters['peerMembership'] = '采用当日已核验的完整题材成分及同窗真实价格，成分核验独立于热门题材排名'
     parameters = {
+        'flow_heat': {'reference': dict(REFERENCE_PARAMETERS), 'session': '连续竞价',
+            'confirmation': '个股资金、市场热度或已知事件至少一项为正，并有第二类独立印证，净分至少3',
+            'ranking': '个股3分钟净流入及公司公告3分，累计个股或行业资金、市场热度、行业强度及题材事件2分，题材热度及跑赢指数1分；流出和相对走弱扣分',
+            'strength': '个股累计资金以净额/成交额调整；市场热度按涨幅与成交额较低分位调整；两项各至多1分',
+            'evidenceAgeSeconds': 180, 'rankingMeaning': '有符号的规则排序分，未校准为成功率'},
         'trend_space': {
             'implementationVersion': POTENTIAL_VERSION,
             'implementation': 'select_potential_picks',
@@ -473,6 +481,10 @@ def build_strategy_publication(run, strategy_id='all', custom_rules=(), top_n=5)
     now = timestamp(run.get('generatedAt'))
     if now is None:
         raise ValueError('扫描缺少带时区的 generatedAt')
+    continuous = market_phase(now) == 'continuous'
+    if strategy_id == 'all':
+        skip = 'trend_space' if continuous else 'flow_heat'
+        rules = [rule for rule in rules if rule['id'] != skip]
     packet = run.get('strategyMarketEvidence') or {}
     cutoff = timestamp(packet.get('cutoffAt')) or now
     paths = {code: _points(series, now, cutoff) for code, series in (packet.get('stocks') or {}).items()
@@ -482,11 +494,12 @@ def build_strategy_publication(run, strategy_id='all', custom_rules=(), top_n=5)
     evaluated = {rule['id']: [] for rule in rules}
     failures = {rule['id']: Counter() for rule in rules}
     candidates = _rows(run)
-    trend_items = {item['code']: item for item in select_potential_picks(run, None)}
+    has_trend = any(rule.get('baseStrategy', rule['id']) == 'trend_space' for rule in rules)
+    trend_items = {item['code']: item for item in select_potential_picks(run, None)} if has_trend else {}
     exclusions = [*list(_candidate_rows(run)), *(run.get('windvanes') or []), *(run.get('nextDayContinuationWatchlist') or []),
                   *((run.get('marketBrief') or {}).get('focusStocks') or [])]
     blocked = _blocked_codes(run, exclusions, now)
-    needs_sequence = any(rule.get('baseStrategy', rule['id']) != 'trend_space' for rule in rules)
+    needs_sequence = any(rule.get('baseStrategy', rule['id']) not in ('trend_space', 'flow_heat') for rule in rules)
     all_groups = any(rule.get('baseStrategy', rule['id']) == 'theme_lead' for rule in rules)
     window = strategy_window(cutoff)
     decision_window = strategy_window(now)
@@ -520,6 +533,17 @@ def build_strategy_publication(run, strategy_id='all', custom_rules=(), top_n=5)
                                                'rewardRisk': original.get('rewardRisk')},
                     'reasons': original['reasons'], 'evidence': [_evidence('趋势风险收益比', original.get('rewardRisk'),
                     original['source'], original['sourceTime'])]}, None)]
+            elif base_id == 'flow_heat':
+                if not continuous or not base:
+                    rejected[rejection or ('eligibility', '本策略仅用于连续竞价')] += 1
+                    continue
+                benchmark_signal = intraday_conviction.index_strength(paths.get(row['code']), benchmark,
+                    index_packet, (packet.get('stocks') or {}).get(row['code']) or {}, now)
+                assessment, qualifies = intraday_conviction.evaluate(row, run, now, base, benchmark_signal)
+                if not qualifies:
+                    rejected['missingEvidence', '个股驱动及独立印证不足，或净分不足'] += 1
+                    continue
+                cached[base_id] = [(assessment, None)]
             elif base_id != 'eligible' and not window_ready:
                 rejected['missingEvidence', waiting_reason] += 1
                 continue
@@ -596,12 +620,34 @@ def build_strategy_publication(run, strategy_id='all', custom_rules=(), top_n=5)
             'risk': '策略形态为当时行情观察，跌破修复低点或同行转弱时重新核验。公告、业绩或解禁覆盖待补。',
         }
         item.update(rank=rank, strategyMatches=matched, reasons=[reason for match in matched for reason in match['reasons']])
+        if any(match['id'] == 'flow_heat' for match in matched):
+            item['risk'] = '个股或板块资金反转、相对强度消失时重新核验。'
         items.append(item)
+    watch = []
+    if continuous and strategy_id in ('all', 'flow_heat'):
+        pool = {}
+        for row in [*candidates, *(run.get('windvanes') or [])]:
+            if not isinstance(row, dict) or not row.get('code'):
+                continue
+            code = row['code']
+            original = pool.get(code) or {}
+            merged = {**original, **{key: value for key, value in row.items() if value is not None and value != {}}}
+            # A sparse projection cannot erase the verified quote from an earlier queue.
+            if original.get('quote') and not assess_limit_entry(code, merged.get('quote'), now).get('limitUp'):
+                merged['quote'] = original['quote']
+            pool[code] = merged
+        for code, row in pool.items():
+            if code in selected or 'ST' in str(row.get('name')).upper() or not re.fullmatch(r'(?:000|001|002|003|600|601|603|605)\d{3}', code):
+                continue
+            observation = intraday_conviction.watch_item(row, run, now, None)
+            if observation:
+                watch.append(observation)
+        watch.sort(key=lambda pair: tuple(-value for value in pair[0]) + (pair[1]['code'],))
     return {'version': VERSION, 'strategyId': strategy_id,
             'strategyName': '全部策略' if strategy_id == 'all' else rules[0]['name'],
             'strategyVersion': VERSION if strategy_id == 'all' else rules[0]['version'],
             'sourceRunId': run.get('run_id'), 'sourceTime': run.get('generatedAt'),
-            'publishedAt': run.get('generatedAt'), 'items': items, 'channels': channels,
+            'publishedAt': run.get('generatedAt'), 'items': items, 'channels': channels, 'heatWatch': [item for _, item in watch],
             'ruleSnapshots': [_rule_snapshot(rule) for rule in rules],
             'selectionPolicy': '按策略顺序轮流取首选，再补下一名；同股合并全部命中通道，合计最多5只',
             'validationStatus': 'unvalidated_rules'}

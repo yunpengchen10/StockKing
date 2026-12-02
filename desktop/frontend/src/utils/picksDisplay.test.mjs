@@ -20,7 +20,7 @@ const flush = async () => { for (let n = 0; n < 30; n++) await Promise.resolve()
 test('only scheduled early scans identify the first scheduled full window', () => {
   const channel = { diagnostics: { windowReady: false, earliestEligibleAt: '09:42' } }
   const note = (official, scanSlot) => pickLedger.channelWindowNote(channel, { official, scanSlot }, String)
-  for (const slot of ['0920', '0940']) assert.match(note(true, slot), /09:42.*按计划首个完整窗口为 09:55/)
+  for (const slot of ['0920', '0925', '0940']) assert.match(note(true, slot), /09:42.*按计划首个完整窗口为 09:55/)
   assert.doesNotMatch(note(false, '0940'), /09:55/)
   assert.doesNotMatch(note(true, '1455'), /09:55/)
 })
@@ -37,6 +37,7 @@ const oldSnapshot = () => snapshot('2026-07-13T10:30:00+08:00', 'manual')
 const latestSnapshot = () => snapshot('2026-10-13T10:30:00+08:00')
 
 const builtins = [
+  ['flow_heat', '资金与热点', '1'],
   ['trend_space', '趋势空间', '1'], ['theme_lead', '题材先手', '2'],
   ['divergence_strength', '分歧转强', '2'], ['countertrend_leader', '逆势领涨', '2'],
 ].map(([id, name, version]) => ({ id, name, version, builtin: true, enabled: true }))
@@ -49,7 +50,7 @@ function strategyCatalog(extra = []) {
 const strategySelect = '下次刷新策略'
 const pinAction = '置顶此打法', unpinAction = '取消置顶'
 
-test('the first render offers all four local strategies while the engine starts and a ready engine restores the catalog', async () => {
+test('the first render offers the local strategies while the engine starts and a ready engine restores the catalog', async () => {
   let ready = false, calls = 0
   const mounted = mountPicks({ GetEngineStatus: async () => ({ready}),
     GetKingPicksStrategies: async () => {
@@ -372,6 +373,41 @@ function publish(saved, runId, items) {
     runId, asOf: saved.generatedAt, publishedAt: saved.generatedAt, version: 'potential-picks-v1', status: 'published', items,
   }
 }
+
+test('auction publications replay as saved and heat observations remain outside the formal shortlist', async () => {
+  const stamp = '2026-11-24T09:25:02+08:00'
+  const saved = snapshot('2026-11-24T09:25:07+08:00')
+  const pick = { rank: 1, code: '600001', name: '竞价样本', price: 11.02, sourceTime: stamp,
+    source: '行情测试源', basisLabel: '竞价成交价', reasons: ['已核实今日竞价成交金额'], evidence: [
+      { label: '竞价成交金额', value: 3400, unit: '万元', source: '行情测试源', sourceTime: stamp },
+    ] }
+  publish(saved, 'king-0925-test', [pick])
+  Object.assign(saved.adaptive.publishedPicks, { scanSlot: '0925', heatWatch: [
+    { code: '002242', name: '风向标样本', price: 30, sourceTime: stamp, source: '行情测试源', reasons: ['已触板，观察板块强度'] },
+    ...Array.from({ length: 10 }, (_, i) => ({ code: String(600010 + i), name: '热度后排' + i,
+      price: 10, sourceTime: stamp, source: '行情测试源', reasons: ['前排之外的热度证据'] })),
+  ] })
+  const mounted = mountPicks({ GetDisplayedKingPicks: async () => saved })
+  try {
+    await flush()
+    const state = mounted.state()
+    assert.match(mounted.visibleText(), /09:25 集合竞价精选.*本轮 1 只.*竞价样本.*已核实今日竞价成交金额.*竞价成交价.*高热度风向标.*风向标样本.*观察板块强度/s)
+    assert.match(mounted.text(), /竞价成交金额.*3,400万元/)
+    assert.doesNotMatch(mounted.visibleText(), /热度后排9/)
+    await mounted.click('查看全部 11 只风向标')
+    assert.match(mounted.visibleText(), /热度后排9.*前排之外的热度证据/s)
+    await mounted.click('收起风向标')
+    assert.doesNotMatch(mounted.visibleText(), /热度后排9/)
+    assert.equal(state.isScanHistory({ mode: 'king_0925' }), true)
+    state.openRecommendationRecords()
+    await flush()
+    assert.deepEqual(mounted.ledgerStocks().map(row => row.code), ['600001'])
+    state.viewMode = 'adaptive'
+    state.result = { ...saved, adaptive: { ...saved.adaptive, publishedPicks: { ...saved.adaptive.publishedPicks, items: [] } } }
+    await flush()
+    assert.match(mounted.visibleText(), /本轮正式精选为空.*高热度风向标.*风向标样本/s)
+  } finally { mounted.dispose() }
+})
 
 test('homepage shows the five published rows, shares their order with records, and screens beyond the list', async () => {
   const saved = snapshot('2026-11-16T14:31:14+08:00')

@@ -235,9 +235,13 @@ onBeforeUnmount(() => { disposed = true; requestId++; stopQuoteUpdates(); quoteL
               <details v-for="rule in round.ruleSnapshots" :key="channelKey(rule)"><summary>{{ rule.name }} · {{ rule.version }} 规则原文</summary><pre>{{ JSON.stringify(rule, null, 2) }}</pre></details>
             </details>
             <p v-if="!round.items.length" class="ledger-note">{{ channelFilter && !currentRecords ? '本轮该打法没有进入正式推荐名单的股票。' : '本轮发布了空名单。' }}</p>
+            <p v-if="round.heatWatch?.length && (currentRecords || !channelFilter)" class="ledger-note">高热度风向标 {{ round.heatWatch.length }} 只，点击“查看该轮精选”可查看当时的观察理由。</p>
             <section v-for="stock in round.items" :key="stock.code" class="signal-row">
               <header><div><b>{{ stock.rank === 1 ? '首选' : '第 ' + stock.rank + ' 名' }} · {{ stock.name }}</b><code>{{ stock.code }}</code></div><n-button size="small" secondary @click="$emit('open-chart', stock)">图表</n-button></header>
               <p v-for="reason in stock.reasons" :key="reason">{{ reason }}</p>
+              <details v-if="stock.evidence?.length" class="match-evidence"><summary>查看入选证据</summary>
+                <dl><template v-for="(point, index) in stock.evidence" :key="index"><dt>{{ point.label }}</dt><dd>{{ formatStrategyEvidence(point.value) }}{{ point.unit }} <small>{{ point.source }} <template v-if="point.sourceTime">· {{ time(point.sourceTime) }}</template></small></dd></template></dl>
+              </details>
               <details v-for="match in stock.strategyMatches || []" :key="channelKey(match)" class="match-evidence">
                 <summary>{{ match.name }} · 通道第 {{ match.rank }} 名 · 版本 {{ match.version }}</summary>
                 <p v-for="reason in match.reasons" :key="reason">{{ reason }}</p>

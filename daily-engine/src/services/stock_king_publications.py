@@ -100,7 +100,7 @@ class PicksPublications:
                     selection = run.get('strategySelection')
                     if isinstance(selection, dict):
                         doc.update({key: selection[key] for key in ('strategyId', 'strategyName', 'strategyVersion',
-                            'channels', 'ruleSnapshots', 'selectionPolicy') if key in selection})
+                            'channels', 'ruleSnapshots', 'selectionPolicy', 'heatWatch') if key in selection})
                         doc['version'] = selection['version']
                 codes = [item['code'] for item in doc['items']]
                 if (len(codes) != len(set(codes)) or len(codes) > 5

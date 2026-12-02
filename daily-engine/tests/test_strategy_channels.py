@@ -238,12 +238,19 @@ def test_round_robin_preserves_multichannel_matches_and_five_limit():
     rows = [candidate(f'60000{i}', 20-i) for i in range(7)]
     run = run_for(rows, {'600006': (10, 10.2, 10.05, 10.25, 10.4),
                          '600000': (10, 10.2, 10.05, 10.25, 10.4)})
+    for row in rows:
+        row['fundEvidence'] = {'asOf': STAMP, 'source': '分时资金',
+            'metrics': {'main_net_flow_3m': 1000000}}
+        row['factorAvailability'] = {'F': {'available': True, 'sourceAsOf': STAMP, 'stockAsOf': STAMP}}
+        row['themeEvidence'] = {'status': 'observed', 'sourceTime': STAMP, 'boardAsOf': STAMP,
+            'source': '行业核验', 'name': '通信', 'rank': 2, 'breadthPct': 60, 'selected': True,
+            'membershipEligible': True, 'marketEligible': True, 'coverage': {'complete': True}}
     result = build_strategy_publication(run)
     assert len(result['items']) == 5
     assert len({r['code'] for r in result['items']}) == 5
     assert '600006' in {r['code'] for r in result['items']}
     first = next(r for r in result['items'] if r['code'] == '600000')
-    assert {m['id'] for m in first['strategyMatches']} == {'trend_space', 'divergence_strength'}
+    assert {m['id'] for m in first['strategyMatches']} == {'flow_heat', 'divergence_strength'}
 
 
 def test_import_preview_enable_and_version_change_are_bound(tmp_path):

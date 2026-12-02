@@ -10,10 +10,10 @@ import unittest
 class ScheduleTests(unittest.TestCase):
     def test_slots_and_duplicate_claims(self):
         script = Path(__file__).with_name("macos-schedule.sh")
-        for stamp, expected in (("1-0910", "0920"), ("2-1020", "1030"),
+        for stamp, expected in (("1-0915", "0925"), ("2-1020", "1030"),
                                 ("3-1445", "1455"), ("4-1530", "review"),
                                 ("5-1545", "weekly"), ("4-1545", None),
-                                ("6-0910", None), ("1-0920", None)):
+                                ("6-0915", None), ("1-0920", None)):
             with self.subTest(stamp=stamp), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 bindir = root / "bin"
@@ -30,7 +30,7 @@ class ScheduleTests(unittest.TestCase):
                 env = {**os.environ, "HOME": str(root), "TEST_STAMP": stamp,
                        "PATH": f"{bindir}:/usr/bin:/bin"}
                 for _ in range(2):
-                    for slot in ("0920", "1030", "1455", "review", "weekly"):
+                    for slot in ("0925", "1030", "1455", "review", "weekly"):
                         subprocess.run(["/bin/sh", str(script), str(app), slot], env=env, check=True)
                 calls = root / "calls"
                 self.assertEqual(calls.read_text() if calls.exists() else "",

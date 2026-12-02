@@ -251,6 +251,10 @@ const publication = computed(() => {
   return saved?.status === 'published' && saved.runId && saved.runId === recordsRunId.value && Array.isArray(saved.items) ? saved : null
 })
 const rankedPicks = computed(() => publication.value?.items || [])
+const heatWatch = computed(() => publication.value?.heatWatch || [])
+const heatWatchExpanded = ref(false)
+const visibleHeatWatch = computed(() => heatWatchExpanded.value ? heatWatch.value : heatWatch.value.slice(0, 10))
+watch(() => publication.value?.runId, () => { heatWatchExpanded.value = false })
 const displayedChannels = computed(() => (publication.value?.channels || []).map(channel => ({
   ...channel,
   publishedCount: rankedPicks.value.filter(stock => stock.strategyMatches?.some(match =>
@@ -689,7 +693,7 @@ function historyNextDayCandidates(item) { return historyResult(item)?.nextDayWat
 function historyContinuationCandidates(item) { return historyResult(item)?.nextDayContinuationWatchlist || [] }
 function historySavedSummary(item) { return savedRecommendationSummary(historyResult(item)) }
 function hasNextDayHistory(item) { return Array.isArray(historyResult(item)?.nextDayWatchlist) }
-function isScanHistory(item) { return ['king_live', 'king_0920', 'king_0922', 'king_0940', 'king_0955', 'king_1030', 'king_1455'].includes(item?.mode) }
+function isScanHistory(item) { return ['king_live', 'king_0920', 'king_0922', 'king_0925', 'king_0940', 'king_0955', 'king_1030', 'king_1455'].includes(item?.mode) }
 function isReviewHistory(item) { return ['king_review', 'king_weekly'].includes(item?.mode) }
 function isRestorableSnapshot(snapshot) {
   const status = String(snapshot?.status || '')
@@ -698,6 +702,7 @@ function isRestorableSnapshot(snapshot) {
 function historySlotLabel(item) {
   if (item?.mode === 'king_review') return '收盘复盘'
   if (item?.mode === 'king_weekly') return '学习检查'
+  if (item?.mode === 'king_0925') return '09:25 集合竞价'
   return historyResult(item).scanSlot || String(item?.mode || '').replace('king_', '')
 }
 function historyStatusLabel(item) {
@@ -899,7 +904,7 @@ onDeactivated(() => {
 
     <section v-if="['adaptive','archive'].includes(viewMode) && restoring && !viewingHistory" class="picks-loading" role="status" aria-live="polite"><n-spin size="small" /><span>正在读取最新已完成的推荐…</span></section>
     <section v-if="viewMode === 'adaptive' && (!restoring || viewingHistory)" class="focus-stocks shortlist" aria-label="上涨潜力精选">
-      <div class="theme-section-heading"><div><h3>上涨潜力精选</h3>
+      <div class="theme-section-heading"><div><h3>{{ publication?.scanSlot === '0925' ? '09:25 集合竞价精选' : '上涨潜力精选' }}</h3>
         <p v-if="publication">本轮 {{ rankedPicks.length }} 只 · 扫描于 {{ formatTime(publication.asOf) }}<template v-if="publication.publishedAt"> · 发布于 {{ formatTime(publication.publishedAt) }}</template><template v-else-if="publication.recordedAt"> · 补录于 {{ formatTime(publication.recordedAt) }}</template></p><p v-if="publication?.strategyName">本轮打法：{{ publication.strategyName }} · v{{ publication.strategyVersion }}</p></div></div>
       <div v-if="displayedChannels.length" class="strategy-channels" aria-label="本轮各打法结果">
         <article v-for="channel in displayedChannels" :key="channel.id">
@@ -915,13 +920,33 @@ onDeactivated(() => {
       <div v-if="rankedPicks.length" class="focus-list">
         <article v-for="stock in rankedPicks" :key="stock.code" class="focus-stock">
           <div class="focus-stock-heading"><div><span class="pick-rank">{{ stock.rank === 1 ? '首选' : '第 ' + stock.rank + ' 名' }}</span><strong>{{ stock.name }}</strong><code>{{ stock.code }}</code></div><n-button size="small" secondary @click="openKline(stock)">查看走势</n-button></div>
-          <div v-if="stock.strategyMatches?.length" class="stock-strategies"><section v-for="match in stock.strategyMatches" :key="match.id"><b>{{ match.name }} · v{{ match.version }}<template v-if="match.rank"> · 该打法第 {{ match.rank }} 名</template></b><p v-for="reason in match.reasons" :key="reason">{{ reason }}</p><p v-for="(evidence, index) in match.evidence" :key="index" class="theme-source">{{ evidence.label }}：{{ formatStrategyEvidence(evidence.value) }}{{ evidence.unit || '' }} · {{ evidence.source || '来源未记录' }}<template v-if="evidence.sourceTime"> · {{ formatTime(evidence.sourceTime) }}</template></p></section></div>
           <p v-for="reason in stock.reasons" :key="reason">{{ reason }}</p>
+          <details v-if="stock.evidence?.length" class="sk-help-details"><summary>查看入选证据</summary>
+            <p v-for="(point, index) in stock.evidence" :key="index" class="theme-source">{{ point.label }} · {{ formatStrategyEvidence(point.value) }}{{ point.unit || '' }} · {{ point.source || '来源未记录' }}<template v-if="point.sourceTime"> · {{ formatTime(point.sourceTime) }}</template></p>
+          </details>
+          <div v-if="stock.strategyMatches?.length" class="stock-strategies">
+            <section v-for="match in stock.strategyMatches" :key="match.id">
+              <b>{{ match.name }} · v{{ match.version }}<template v-if="match.rank"> · 该打法第 {{ match.rank }} 名</template></b>
+              <p v-for="reason in (match.reasons || []).filter(reason => !stock.reasons?.includes(reason))" :key="reason">{{ reason }}</p>
+              <details v-if="match.evidence?.length" class="sk-help-details"><summary>查看打法证据</summary>
+                <p v-for="(point, index) in match.evidence" :key="index" class="theme-source">{{ point.label }} · {{ formatStrategyEvidence(point.value) }}{{ point.unit || '' }} · {{ point.source || '来源未记录' }}<template v-if="point.sourceTime"> · {{ formatTime(point.sourceTime) }}</template></p>
+              </details>
+            </section>
+          </div>
           <p v-if="stock.risk">风险：{{ stock.risk }}</p>
           <p class="theme-source">{{ stock.basisLabel || '扫描参考价' }} ¥{{ observationPrice(stock.price) }} · {{ quoteSourceLabel(stock.source) }} · {{ formatTime(stock.sourceTime) }}</p>
         </article>
       </div>
-      <p v-else class="shortlist-empty" role="status">{{ publication ? '本轮没有符合上涨潜力和未触板条件的股票。' : (adaptive.generatedAt || result.generatedAt) ? '该轮未留存可核验的已发布精选名单。' : '完成扫描后，精选会显示在这里。' }}</p>
+      <p v-else class="shortlist-empty" role="status">{{ publication ? '本轮正式精选为空。' : (adaptive.generatedAt || result.generatedAt) ? '该轮未留存可核验的已发布精选名单。' : '完成扫描后，精选会显示在这里。' }}</p>
+      <section v-if="heatWatch.length" aria-label="高热度风向标">
+        <div class="theme-section-heading"><div><h3>高热度风向标</h3><p>本轮观察 {{ heatWatch.length }} 只，单独记录热度和入选缺口。</p></div></div>
+        <div id="heat-watch-list" class="focus-list"><article v-for="stock in visibleHeatWatch" :key="stock.code" class="focus-stock">
+          <div class="focus-stock-heading"><div><strong>{{ stock.name }}</strong><code>{{ stock.code }}</code></div><n-button size="small" secondary @click="openKline(stock)">查看走势</n-button></div>
+          <p v-for="reason in stock.reasons" :key="reason">{{ reason }}</p><p v-if="stock.risk">{{ stock.risk }}</p>
+          <p class="theme-source">观察参考价 ¥{{ observationPrice(stock.price) }} · {{ quoteSourceLabel(stock.source) }} · {{ formatTime(stock.sourceTime) }}</p>
+        </article></div>
+        <n-button v-if="heatWatch.length > 10" secondary :aria-expanded="heatWatchExpanded" aria-controls="heat-watch-list" @click="heatWatchExpanded = !heatWatchExpanded">{{ heatWatchExpanded ? '收起风向标' : '查看全部 ' + heatWatch.length + ' 只风向标' }}</n-button>
+      </section>
     </section>
 
     <n-modal v-model:show="screenVisible" preset="card" title="自定义选股" style="width:min(580px, 94vw)" :mask-closable="true">
@@ -1434,7 +1459,7 @@ onDeactivated(() => {
       </n-spin>
     </section>
     <n-drawer v-model:show="methodVisible" :width="500" placement="right"><n-drawer-content title="精选 · 方法与使用" closable><div class="pick-explanation">
-      <template v-if="viewMode === 'adaptive' && !viewingHistory"><h3>上涨潜力精选</h3><p>每轮最多五只。比较当时的趋势、上方空间和回落风险，剔除已经触及涨停的股票。临近涨停且尚未触板的股票仍可入选。首页和推荐记录读取同一份已发布名单。</p><p>自定义选股按照你输入的条件匹配本轮报价。核验结果可以查看已到期信号的后续走势。</p></template>
+      <template v-if="viewMode === 'adaptive' && !viewingHistory"><h3>本地精选</h3><p>09:25 核验集合竞价结果。盘中按所选打法评估，正式精选每轮最多五只。每只股票保留发布时的理由、价格和行情时间。高热度风向标可单独查看。</p><p>在推荐记录中可以查看原始名单、当轮规则及已到期样本的价格变化。</p></template>
       <template v-else>
       <ol class="usage-steps"><li><b>刷新扫描</b> · 检查列表生成时间、行情源时间和覆盖范围。</li><li><b>为何入选</b> · 查看实际因子、价格结构与失效条件。</li><li><b>图表</b> · 使用共用行情核对当前结构。</li><li><b>延后复盘</b> · 查看T+1、T+3、T+5的观察变化与模拟成交。</li></ol>
       <h3>机会精选 · 资金、持续趋势与入场位置</h3><p>全市场当日累计资金快照用于发现资金流向的板块和个股；随后核验同源30分钟资金净额、完整行业成分覆盖与持续价格结构，最后检查当前价格距结构低点的ATR距离。必需证据缺失时保留观察，不赋予 F-A 资格。每轮最多5只，不凑数；板块强度、个股强度、资金持续性、路径效率和入场距离的相对分位等权排序，展示原值、分位和权重。资金是供应商分类估算，排序不代表胜率或已成交收益。旧 E / M 名单保留原始版本，仅供历史复核。</p>
@@ -1445,7 +1470,7 @@ onDeactivated(() => {
       <details><summary>旧版历史分支名称</summary><div class="branch-list"><div v-for="(item,key) in PICK_BRANCHES" :key="key"><code>{{ key }}</code><span>{{ item.name }}</span></div></div></details>
       <h3>预测任务与复盘</h3><p>上午方向观察单独评估首次信号到当日收盘的表现与回撤，并保留T+1合法退出的扣费收益评估。下午入场任务继续考察下一交易日合法退出。潜伏、延续独立研究次日价格事件，不能用触板代替可成交盈利。各任务独立成熟、训练和验证。行情身份或价格路径存在冲突时隔离相关数据，旧模型不继续使用失效的数据版本。</p><p>模型使用时间顺序的训练、校准、滚动检验与最终留出。未完成验证时保留规则研究状态，不显示预测概率；启用模型后必须满足预期净收益和风险调整效用均为正，允许本轮零只。</p>
       <h3>策略分组</h3><p>V1.2三档共用研究排序，分别执行乖离、ATR、结构盈亏比、业绩与解禁门槛。事件风险覆盖未知时仅观察；已知负面业绩预告或超限解禁独立否决。激进档在分钟突破已核验时允许上方压力与盈亏比未知，但不生成目标价；已知盈亏比仍须达标。旧版不同策略的分值不能直接比较，旧契约模型不会用于新规则。</p>
-      <details><summary>定时扫描与学习</summary><p>北京时间09:20盘前观察；09:40、09:55、10:30、14:55独立扫描；15:30归档与到期复盘；周五15:45本地训练。自动推荐和自动学习分别控制。错过时点保留遗漏记录，手动刷新不计入正式训练。</p><p>默认至少120个成熟交易日、1000条有效样本，并满足训练和校准分段要求后才检验模型。独立留出段至少60个信号日、50笔完成交易；训练与验证按实际标签结束时间隔离，至少留5个交易日间隔。扣费收益与相对优势的置信下界须为正，回撤不恶化，再从模型实际创建后开展至少20个交易日且至少50笔完成观察的前瞻影子验证。失败标签日与空仓日保留，未达要求继续使用规则。</p><p>本地精选读取后台最新完成并保存的扫描，页面可见时每30秒自动同步，返回页面时重新读取。主推荐、日线观察、潜伏与延续观察随同一快照更新。“刷新扫描”成功后以新结果覆盖当前列表，失败时保留已保存的结果；新一轮无合格候选时明确显示空结果。查看扫描历史时保留所选快照，点击“返回当前”恢复最新结果。模拟成交使用下一完整分钟入场，满足T+1后尝试期限收盘退出；遇跌停、停牌或容量不足则继续持仓，逐日标价并等待首个有完整证据的可卖分钟。缺路径不跳过，未成交独立记录；价格观察与模拟收益均不是用户真实交易。</p></details>
+      <details><summary>定时扫描与学习</summary><p>交易日按北京时间 09:25 核验集合竞价，09:40、09:55、10:30、14:55 运行盘中扫描，15:30 归档与复盘。每周五 15:45 运行本地训练。自动推荐和自动学习分别控制。错过时点保留遗漏记录，手动刷新不计入正式训练。</p><p>默认至少120个成熟交易日、1000条有效样本，并满足训练和校准分段要求后才检验模型。独立留出段至少60个信号日、50笔完成交易；训练与验证按实际标签结束时间隔离，至少留5个交易日间隔。扣费收益与相对优势的置信下界须为正，回撤不恶化，再从模型实际创建后开展至少20个交易日且至少50笔完成观察的前瞻影子验证。失败标签日与空仓日保留，未达要求继续使用规则。</p><p>本地精选读取后台最新完成并保存的扫描，页面可见时每30秒自动同步，返回页面时重新读取。主推荐、日线观察、潜伏与延续观察随同一快照更新。“刷新扫描”成功后以新结果覆盖当前列表，失败时保留已保存的结果；新一轮无合格候选时明确显示空结果。查看扫描历史时保留所选快照，点击“返回当前”恢复最新结果。模拟成交使用下一完整分钟入场，满足T+1后尝试期限收盘退出；遇跌停、停牌或容量不足则继续持仓，逐日标价并等待首个有完整证据的可卖分钟。缺路径不跳过，未成交独立记录；价格观察与模拟收益均不是用户真实交易。</p></details>
       </template>
     </div></n-drawer-content></n-drawer>
     <n-drawer v-model:show="explanationVisible" :width="520" placement="right"><n-drawer-content :title="`${nameOf(selectedPick)} · ${selectedIsInsufficient ? '交易条件未满足' : '为什么入选'}`" closable><div class="pick-explanation">

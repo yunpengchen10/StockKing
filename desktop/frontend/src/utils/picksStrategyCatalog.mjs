@@ -46,7 +46,7 @@ export function readStrategyChoices(storage) {
     const cached = validateStrategyCatalog(JSON.parse(storage.getItem(STRATEGY_CHOICES_KEY)))
     return displayChoices(cached.items)
   } catch {
-    return Array.from(builtinNames, ([id, name]) => ({ id, name, enabled: true, builtin: true }))
+    return Array.from([['flow_heat', '资金与热点'], ...builtinNames], ([id, name]) => ({ id, name, enabled: true, builtin: true }))
   }
 }
 

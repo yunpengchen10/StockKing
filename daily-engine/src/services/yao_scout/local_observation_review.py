@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 TZ = ZoneInfo("Asia/Shanghai")
 STATE_KEY = "king-local-observation-review-v1"
-SCAN_MODES = {"king_live", "king_0920", "king_0922", "king_0940", "king_0955", "king_1030", "king_1455"}
+SCAN_MODES = {"king_live", "king_0920", "king_0922", "king_0925", "king_0940", "king_0955", "king_1030", "king_1455"}
 MAX_REVIEW_SOURCE_BYTES = 256 * 1024 * 1024
 MAX_REVIEW_ROWS = 20
 MAX_REVIEW_CANDIDATES = 2000

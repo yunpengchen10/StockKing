@@ -63,6 +63,68 @@ def _ranked(records, axes):
     return sorted(rank.index, key=lambda code: (rank[code], code))
 
 
+def hot_stock_seeds(frame, observed_at, limit):
+    """Reserve research for liquid relative leaders while the full-pool quotes are fresh."""
+    from .limit_entry import _known
+    from .theme_rotation import _invalid_quote_evidence
+
+    now = _at(observed_at)
+    if now is None or _session(now) is None or limit < 1:
+        return []
+    records, originals = [], {}
+    for row in frame.to_dict('records'):
+        quote = row.get('market_quote')
+        code = str(row.get('code') or '')
+        if (not isinstance(quote, dict) or quote.get('code') != code or code in originals
+                or not quote.get('source') or _invalid_quote_evidence(row, quote)):
+            continue
+        stamp = _at(quote.get('source_time'))
+        if (not stamp or _session(stamp) != _session(now)
+                or not 0 <= (now - stamp).total_seconds() <= 30 or not _known(quote, stamp, now)):
+            continue
+        price, previous, amount = (_number(quote.get(k)) for k in ('price', 'previous_close', 'amount_cny'))
+        if any(value is None or value <= 0 for value in (price, previous, amount)):
+            continue
+        change = 100 * (price / previous - 1)
+        reported = _number(quote.get('change_pct'))
+        if reported is not None and abs(change - reported) > .15:
+            continue
+        originals[code] = row
+        records.append({'code': code, 'change': change, 'amount': amount})
+    if len(records) < 2:
+        return []
+    sample = pd.DataFrame(records).set_index('code')
+    # Rank by the weaker of activity and relative performance so that a large
+    # laggard or an illiquid gap alone cannot top both dimensions.
+    ranks = sample.rank(pct=True, method='average')
+    market_change = sample.change.median()
+    sample['heat'] = ranks.min(axis=1)
+    leaders = sample[(sample.change > market_change) & (sample.amount > sample.amount.median())]
+    leaders = leaders.sort_values(['heat', 'change', 'code'], ascending=[False, False, True])
+    result = []
+    for code, metrics in leaders.head(max(1, limit // 8)).iterrows():
+        row = originals[code]
+        quote = row['market_quote']
+        result.append({**row, 'marketHeatEvidence': {
+            'source': quote['source'], 'sourceTime': quote['source_time'], 'observedAt': now.isoformat(),
+            'comparisonCount': len(sample), 'amountCny': metrics['amount'],
+            'amountPercentile': round(100 * ranks.at[code, 'amount'], 2),
+            'returnPercentile': round(100 * ranks.at[code, 'change'], 2),
+            'changePct': round(metrics['change'], 4), 'marketMedianChangePct': round(market_change, 4),
+            'relativeToMarketPct': round(metrics['change'] - market_change, 4),
+        }})
+    return result
+
+
+def prioritize_hot_stocks(queued, seeds, limit):
+    """Keep the leader's research slot through subsequent theme/event reallocations."""
+    lookup = {row['code']: row for row in queued}
+    promoted = [{**lookup.get(seed['code'], seed), 'marketHeatEvidence': seed['marketHeatEvidence']}
+                for seed in seeds]
+    seen = {row['code'] for row in promoted}
+    return [*promoted, *(row for row in queued if row['code'] not in seen)][:limit]
+
+
 def discovery_lanes(rows, now, *, previous_rows=None, previous_at=None, catalysts=None):
     """Return lane orders and per-code audit packets from validated selections.
 

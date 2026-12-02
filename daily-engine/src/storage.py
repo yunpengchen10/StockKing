@@ -2636,7 +2636,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         started = time.monotonic()
         cap = max(1, min(int(result_limit), 4))
         seconds = max(.1, min(float(budget_seconds), 5.0))
-        scan_modes = ('king_live', 'king_0920', 'king_0922', 'king_0940',
+        scan_modes = ('king_live', 'king_0920', 'king_0922', 'king_0925', 'king_0940',
                       'king_0955', 'king_1030', 'king_1455')
         # Construct only static JSON paths; no caller text becomes SQL.
         def scalar(path):

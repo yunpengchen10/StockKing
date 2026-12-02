@@ -44,7 +44,7 @@ def _picks_json_response(payload: Dict[str, Any]) -> JSONResponse:
 class PicksRequest(BaseModel):
     max_per_board: int = Field(5, ge=5, le=50)
     force: bool = False
-    scan_slot: Literal["auto", "live", "0920", "0922", "0940", "0955", "1030", "1455"] = "live"
+    scan_slot: Literal["auto", "live", "0920", "0922", "0925", "0940", "0955", "1030", "1455"] = "live"
     top_n: int = Field(5, ge=0, le=5)
     official: bool | None = None
     allow_missed: bool = False

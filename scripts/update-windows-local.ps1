@@ -128,7 +128,7 @@ $databaseBackup = Assert-InstallChild (Join-Path $backupRoot 'databases')
 $taskBackup = Assert-InstallChild (Join-Path $backupRoot 'tasks')
 $manifestPath = Assert-InstallChild (Join-Path $backupRoot 'manifest.json')
 $expectedTasks = @(
-    @{ Name = 'Stock King Adaptive 0922 Scan'; Slot = '0920' },
+    @{ Name = 'Stock King Adaptive 0925 Scan'; Slot = '0925' },
     @{ Name = 'Stock King Adaptive 0940 Scan'; Slot = '0940' },
     @{ Name = 'Stock King Adaptive 0955 Scan'; Slot = '0955' },
     @{ Name = 'Stock King Adaptive 1030 Scan'; Slot = '1030' },
@@ -254,6 +254,9 @@ print(json.dumps(records, ensure_ascii=True))
             throw "Scheduled task does not point to the new installation: $($expected.Name)"
         }
         $previous = @($oldTaskRecords | Where-Object { $_.name -eq $expected.Name })
+        if ($expected.Slot -eq '0925' -and $previous.Count -eq 0) {
+            $previous = @($oldTaskRecords | Where-Object { $_.name -eq 'Stock King Adaptive 0922 Scan' })
+        }
         if ($task.Settings.Enabled) { throw "Task must remain disabled until all checks finish: $($expected.Name)" }
         $wasEnabled = $previous.Count -eq 1 -and $previous[0].enabled
         $taskChecks += [pscustomobject]@{ name = $expected.Name; path = $task.TaskPath; executable = $actionExe; arguments = $action.Arguments; workingDirectory = $action.WorkingDirectory; previousEnabled = [bool]$wasEnabled; enabledAfterUpdate = $false; verifiedAtUtc = [DateTime]::UtcNow.ToString('o') }
