@@ -1,0 +1,92 @@
+--- a/daily-engine/src/services/yao_scout/intraday_selection.py
++++ b/daily-engine/src/services/yao_scout/intraday_selection.py
+@@ -58,7 +58,7 @@
+     return 1 + sum(v < value for v in values) + (values.count(value)-1)/2
+
+
+-def shortlist(nominations, matches, now):
++def shortlist(nominations, matches, now, *, daily_ranks=None):
+     decisions, skipped = {}, {}
+     for idx, code in enumerate(nominations, 1):
+         row = matches[code]['row']
+@@ -74,7 +74,10 @@
+         x['ranks'] = [i, _rank(bodies, -x['bodyRatio']), _rank(gaps, abs(x['vwapGapPct']))]
+         x['meanRank'] = sum(x['ranks'])/3
+     selected, exposure = [], Counter()
+-    for code in sorted(decisions, key=lambda c: decisions[c]['meanRank']):
++    # Priority also applies at the industry cut. Non-matches still compete
++    # on all three intraday ranks; the cap and every subsequent check stand.
++    priority = daily_ranks or {}
++    for code in sorted(decisions, key=lambda c: (priority.get(c, float('inf')), decisions[c]['meanRank'])):
+         sector = decisions[code]['industry']
+         if sector and exposure[sector] >= SECTOR_LIMIT:
+             skipped[code] = '同行业已入选2只'
+--- a/daily-engine/src/services/yao_scout/regime_guard.py
++++ b/daily-engine/src/services/yao_scout/regime_guard.py
+@@ -318,18 +318,27 @@
+             guard['publicationRoute'] = final
+             if item['price'] > data['price']*(1+final['maxRisePct']/100)+1e-9:
+                 reason = '发布前证据变化，价格超过防御复核幅度'
+-        if not reason and item['code'] not in seen and len(seen) >= LIMIT[mode]:
+-            reason = f'{mode}档当天新增额度已满'
++        if not reason:
++            limit = LIMIT[mode]
++            daily = data.get('indexSwitch')
++            if daily is not None:
++                cap = daily.get('cap') if isinstance(daily, dict) else None
++                if type(cap) is not int or not 0 <= cap <= 3:
++                    reason = '日线新增额度无法核验'
++                else:
++                    limit = min(limit, cap)
++        if not reason and item['code'] not in seen and len(seen) >= limit:
++            reason = '日线新增额度已满' if limit < LIMIT[mode] else f'{mode}档当天新增额度已满'
+         elif not reason and item['code'] not in seen:
+             reason = conflict(item, [*prior,*accepted])
+         if reason:
+             denied[item['code']] = reason
+         else:
+             repeat = item['code'] in seen
+-            guard.update(dayLimit=LIMIT[mode], previouslyPublished=repeat, priorDistinct=len(seen))
++            guard.update(dayLimit=limit, previouslyPublished=repeat, priorDistinct=len(seen))
+             item['reasons'].append(f"发布复核采用{final['route']}，{final['routeReason']}，涨幅上限{final['maxRisePct']:.2f}%。")
+             item['reasons'].append('当日已发股票重新复核，不新增名额。' if repeat
+-                                   else f'{mode}档，当日正式盘中新增第{len(seen)+1}只，上限{LIMIT[mode]}只。')
++                                   else f'{mode}档，当日正式盘中新增第{len(seen)+1}只，上限{limit}只。')
+             accepted.append(item)
+             seen.add(item['code'])
+     return accepted, denied
+--- a/daily-engine/src/services/yao_scout/strategy_channels.py
++++ b/daily-engine/src/services/yao_scout/strategy_channels.py
+@@ -641,13 +641,31 @@
+             if depth < len(codes) and codes[depth] not in selected and len(selected) < (5 if combined else limit):
+                 selected.append(codes[depth])
+     if combined:
+-        selected, decisions, skipped = intraday_selection.shortlist(selected, matches, now)
++        daily, ranks = None, {}
++        if adaptive:
++            # Use one completed-session snapshot throughout this scan.  Never
++            # admit a daily pick that failed all intraday channels.
++            from .index_snapshot import current, shortlist
++            snapshot = current(now)
++            if snapshot is not None:
++                approved = shortlist(snapshot)
++                ranks = {code: rank for rank, code in enumerate(approved, 1) if code in matches}
++                selected = list(dict.fromkeys([*ranks, *selected]))[:5]
++                daily = {key: snapshot[key] for key in ('asof', 'route', 'cap')}
++                channels[0]['diagnostics']['indexSwitch'] = dict(
++                    daily, approvedCount=len(approved), matchedRanks=ranks)
++        selected, decisions, skipped = intraday_selection.shortlist(selected, matches, now, daily_ranks=ranks)
+         selected = intraday_selection.screen_premium(selected[:limit], evaluated, decisions, skipped)
+         selected = intraday_selection.timing_policy.screen(selected, matches, run, paths, decisions, skipped, now)
+         policy = intraday_selection.POLICY
+         if adaptive:
+             selected = regime_guard.apply_scan(selected, matches, paths, benchmark, run, decisions, skipped, now)
+             policy += regime_guard.RULE
++            if daily is not None:
++                for code in selected:
++                    decisions[code]['indexSwitch'] = dict(daily, hit=code in ranks, rank=ranks.get(code))
++                policy += (f" {daily['asof']}日线与盘中通道共同命中的股票按日线顺序优先，"
++                           f"其余保留盘中排序。当日新增数量同时受日线上限{daily['cap']}只约束。")
+         channels[0]['diagnostics']['combinedExclusions'] = skipped
+         if skipped:
+             policy += ' 本轮初筛剔除' + '、'.join(

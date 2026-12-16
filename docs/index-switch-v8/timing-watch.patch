@@ -1,0 +1,105 @@
+--- a/holdings-watch-v1/holdings_monitor.py
++++ b/holdings-watch-v1/holdings_monitor.py
+@@ -20,6 +20,11 @@
+ from watch.review import HOME, breadth, clock, fresh, peer_ok, sample, session, stamp
+ from notify.local_notice import send_notice
+ import regime_guard
++from pathlib import Path
++import sys
++sys.path.append(str(Path(__file__).resolve().parent.parent))
++from index_switch.index_snapshot import current as daily_model
++from index_switch.decisions import holding as daily_review
+
+ SUPPORTED = re.compile(r'(?:000|001|002|003|300|301|302|600|601|603|605|688|689)[0-9]{3}')
+ LABELS = {'add': '加仓复核', 'reduce': '减仓复核', 'exit': '清仓复核',
+@@ -342,7 +347,14 @@
+         return _star_advice(row, pressure, supported, weak_market, weak_peers)
+
+     mode = regime_guard.apply_holdings(row, q, now, weak_peers, falling, f3 < 0 and f5 < 0, supported)
+-    # Keep the current exit criteria and never use the historical score as a sell signal.
++    # A close signal cannot bypass fresh quotes, T+1, minute evidence or locked markets.
++    daily = row.get('indexSwitch')
++    if daily and daily.get('reason') and row['sellable'] > 0:
++        action = 'reduce' if row['todayQuantity'] else 'exit'
++        scope = '仅复核昨日及以前的可卖部分，今天新增不可卖' if row['todayQuantity'] else '请核对实际可卖数量'
++        branch = '防守' if daily['route'] == 'defensive' else '原规则'
++        return _result(row, 'reviewed', action, f"{daily['asof']}收盘指数切换 · {branch}",
++                       daily['reason'], scope)
+     market_decline = (market['median'] < 0 or market.get('tailDownPct', 0) >= 10
+                       or (market['median5'] is not None and market['median5'] <= -.5))
+     broad_pressure = (mode == regime_guard.CAUTIOUS and market_decline and falling and f3 < 0 and f5 < 0
+@@ -559,6 +571,7 @@
+     scan = _scan({c: row for c, (row, _) in valid.items()}, db, report, now, started)
+     if scan is None:
+         return report
++    snapshot = daily_model(scan.checked)
+     observations, alerts = [], []
+     active = {c: key for c, (_, key) in valid.items()}
+     for c, (row, key) in valid.items():
+@@ -576,6 +589,9 @@
+             # A corporate action can change the per-share basis. Do not use a
+             # pre-adjustment peak for a later comparison after the flag clears.
+             active.pop(c)
++        model = daily_review(snapshot, original[c], row, scan.quotes[c].get('pre_close'))
++        if model:
++            row['indexSwitch'] = model
+         _assess(row, scan.quotes[c], scan.details.get(c), scan.checked)
+         if row.get('marketMode'):
+             row['reasons'].append(f"盘中{row['marketMode']}档，{row['marketModeReason']}")
+--- a/watch-v1/watch/review.py
++++ b/watch-v1/watch/review.py
+@@ -57,6 +57,13 @@
+                 rec=eligible.setdefault(code,dict(origin=d['runId'],wasPick=False))
+                 if band=='items':rec['wasPick']=True
+                 if auction:rec['auctionPrice']=row['price']
++    from index_switch.index_snapshot import current, shortlist
++    from index_switch.decisions import candidate_rows
++    snapshot=current(now)
++    for code, nomination in candidate_rows(snapshot, shortlist(snapshot)).items():
++        if MAIN.fullmatch(code):
++            eligible.setdefault(code, nomination).update(dailyRank=nomination['dailyRank'],
++                                                        dailyClose=nomination['dailyClose'])
+     if not eligible:return {},{},set()
+     # A stale snapshot supplies identifiers only. All prices and flows are re-fetched.
+     with closing(read_db(HOME/'market-emotion/market-emotion.sqlite3')) as db:
+@@ -159,10 +166,14 @@
+     pool={}
+     for c in eligible:
+         if c in seen or not safe(quotes.get(c),now):continue
++        if 'dailyClose' in eligible[c] and (
++                abs(quotes[c]['pre_close']-eligible[c]['dailyClose'])>.005
++                or quotes[c]['name'].upper().startswith(('XD','XR','DR'))):
++            continue
+         s=breadth([x for x in pools[sectors[c]] if x!=c],quotes,prior,3)
+         if peer_ok(m,s):pool[c]=s
+     # Cap detailed provider requests. Prefer current liquidity and peer support among near-VWAP stocks.
+-    rank=lambda c:(not eligible[c]['wasPick'],-pool[c]['up'],abs(quotes[c]['price']*quotes[c]['volume']/quotes[c]['amount']-1),-quotes[c]['amount'],c)
++    rank=lambda c:(eligible[c].get('dailyRank',99),not eligible[c]['wasPick'],-pool[c]['up'],abs(quotes[c]['price']*quotes[c]['volume']/quotes[c]['amount']-1),-quotes[c]['amount'],c)
+     candidates=sorted(pool,key=rank)[:15]
+     passed={}
+     with ThreadPoolExecutor(4) as tp:
+--- a/watch-v1/watch_main.py
++++ b/watch-v1/watch_main.py
+@@ -5,6 +5,7 @@
+ from contextlib import closing
+ HERE=Path(__file__).resolve().parent
+ sys.path.insert(0,str(HERE))
++sys.path.append(str(HERE.parent))
+ from watch.review import APP,HOME,REPORTS,roster,session,clock,evaluate,send_notice,fresh,stamp
+
+ def jsonstr(x):
+@@ -107,6 +108,14 @@
+             value=fn(HOME,now,REPORTS,extra=records)
+             out[name]=value.get('status','ok') if isinstance(value,dict) else 'ok'
+         except Exception as err:out[name]='failed '+repr(err)[:320]
++    if now.hour >= 15 and not (APP/'config/auto-recommendations.disabled').exists():
++        try:
++            for key in ('OPENBLAS_NUM_THREADS','MKL_NUM_THREADS','OMP_NUM_THREADS','NUMEXPR_NUM_THREADS'):
++                os.environ[key]='2'
++            from index_switch.compute import refresh_close
++            out['indexSwitch']=refresh_close(REPORTS/'index-switch-v1',now)
++        except Exception as err:
++            out['indexSwitch']='failed '+type(err).__name__
+     return out
+
+ def main(mode):

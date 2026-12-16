@@ -608,6 +608,23 @@ def build_strategy_publication(run, strategy_id='all', custom_rules=(), top_n=5)
         for codes in ranked:
             if depth < len(codes) and codes[depth] not in selected and len(selected) < limit:
                 selected.append(codes[depth])
+    daily, ranks = None, {}
+    policy = '按策略顺序轮流取首选，再补下一名；同股合并全部命中通道，合计最多5只'
+    if (continuous and strategy_id == 'all' and run.get('official') is True
+            and run.get('scanSlot') in ('0940', '0955', '1030', '1455')
+            and rules and all(rule.get('builtin') for rule in rules)):
+        from .index_switch.index_snapshot import current, shortlist
+        snapshot = current(now)
+        if snapshot is not None:
+            # Promote only names that already passed an intraday channel.
+            approved = shortlist(snapshot)
+            ranks = {code: rank for rank, code in enumerate(approved, 1) if code in matches}
+            daily = {key: snapshot[key] for key in ('asof', 'route', 'cap')}
+            selected = list(dict.fromkeys([*ranks, *selected]))[:min(limit, daily['cap'])]
+            channels[0]['diagnostics']['indexSwitch'] = dict(
+                daily, approvedCount=len(approved), matchedRanks=ranks)
+            policy += (f" {daily['asof']}日线与盘中通道共同命中的股票按日线顺序优先，"
+                       f"其余保留盘中排序。本轮最多{daily['cap']}只。")
     items = []
     for rank, code in enumerate(selected, 1):
         row, matched = matches[code]['row'], matches[code]['matches']
@@ -620,6 +637,8 @@ def build_strategy_publication(run, strategy_id='all', custom_rules=(), top_n=5)
             'risk': '策略形态为当时行情观察，跌破修复低点或同行转弱时重新核验。公告、业绩或解禁覆盖待补。',
         }
         item.update(rank=rank, strategyMatches=matched, reasons=[reason for match in matched for reason in match['reasons']])
+        if daily is not None:
+            item['selectionEvidence'] = {'indexSwitch': dict(daily, hit=code in ranks, rank=ranks.get(code))}
         if any(match['id'] == 'flow_heat' for match in matched):
             item['risk'] = '个股或板块资金反转、相对强度消失时重新核验。'
         items.append(item)
@@ -649,7 +668,7 @@ def build_strategy_publication(run, strategy_id='all', custom_rules=(), top_n=5)
             'sourceRunId': run.get('run_id'), 'sourceTime': run.get('generatedAt'),
             'publishedAt': run.get('generatedAt'), 'items': items, 'channels': channels, 'heatWatch': [item for _, item in watch],
             'ruleSnapshots': [_rule_snapshot(rule) for rule in rules],
-            'selectionPolicy': '按策略顺序轮流取首选，再补下一名；同股合并全部命中通道，合计最多5只',
+            'selectionPolicy': policy,
             'validationStatus': 'unvalidated_rules'}
 
 
