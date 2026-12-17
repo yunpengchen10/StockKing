@@ -1,0 +1,4 @@
+# Preserve the exact Windows runtime source snapshot.
+monitor/**/*.py -text
+figures/*.png binary
+research/*.csv text eol=lf
