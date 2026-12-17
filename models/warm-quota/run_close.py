@@ -96,6 +96,9 @@ def calculate(panel, demo):
     )
     if not demo:
         result["order"] = active["order"]
+        if "mlpGrowth" in active:
+            result["ranking"] = quota_snapshot.describe(active)
+            result["originalOrder"] = daily["order"]
     return result
 
 

@@ -3,6 +3,7 @@ __pycache__/
 .venv/
 .env*
 *.npz
+!monitor/index_switch/mlp_growth/mlp_log_2026.npz
 *.npy
 *.parquet
 *.json

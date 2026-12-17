@@ -10,6 +10,10 @@ Stock King 把 A 股选股和个股研究放在同一个桌面工作台。打开
 
 [指数切换模型与本地训练](docs/INDEX_SWITCH.md) · [三层选股算法与 2023–2026 年回测](models/warm-quota/README.md)
 
+## MLP + Log Growth · 收盘候选重排
+
+在 440 只股票的日线筛选通过后，模型从合格候选中选出最多 12 只调整复核优先级。其他合格股票继续保留，原有持仓、预算、退出和盘中复核条件不变。[查看模型权重、运行方法和验证范围](models/warm-quota/MLP_LOG_GROWTH.md)。下方回测对应加入重排之前的模型。
+
 ## 仅行情回暖递补 · 三层选股模型
 
 [查看详细说明、模型源码与复算方法](models/warm-quota/README.md) · [逐日模拟权益](models/warm-quota/research/daily.csv) · [逐年、逐月与每五个交易日明细](models/warm-quota/research/periods.csv)

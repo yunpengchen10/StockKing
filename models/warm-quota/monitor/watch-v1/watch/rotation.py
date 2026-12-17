@@ -260,6 +260,8 @@ def confirmed(obs,info):
         why=f"日线第{rank}名，同业上涨{peers[c]['up']:.0f}%，短时资金净流入，回踩后反弹"
         if selection and selection['route']=='fallback':
             why=quota.headline(selection)+'。'+why
+        elif selection and selection.get('ranking')=='applied' and rank<=selection['reranked']:
+            why=quota.mlp_growth.LABEL+' 重排 · '+why
         items[c]=dict(code=c,name=q['name'],price=q['price'],industry=obs['industries'][c],
                       bid=q['bid1'],ask=q['ask1'],askShares=q['ask_size'],source=q['source'],
                       sourceTime=q['source_time'],timing=facts,origin='index-close-v1/'+info['close'],
